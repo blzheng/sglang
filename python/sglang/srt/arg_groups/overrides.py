@@ -469,13 +469,12 @@ def supports_mamba_cache_extra_buffer(view: Any, hf_config: Any) -> bool:
     return False
 
 
-@register_post_process
-def _mamba_radix_cache_resolution(view: Any) -> dict:
-    """Resolve hybrid-Mamba cache settings using the current page size and overlap policy."""
+def routes_mamba_radix_cache(hf_config: Any, model_arch: str) -> bool:
+    """Whether ``model_arch`` routes through the hybrid-mamba radix cache
+    handling: either the linear-attention registry says so, or the arch is one
+    of the mamba-radix archs (GraniteMoeHybrid only when it has mamba layers).
+    Pure read."""
     from sglang.srt.configs.linear_attn_model_registry import get_linear_attn_spec
-
-    hf_config = model_config_of(view).hf_config
-    model_arch = hf_config.architectures[0]
 
     in_branch = model_arch in _MAMBA_RADIX_CACHE_ARCHS
     if model_arch == "GraniteMoeHybridForCausalLM":
@@ -486,7 +485,16 @@ def _mamba_radix_cache_resolution(view: Any) -> dict:
     # Specs registered by config predicate (archs=[]) are only reachable
     # through the HF config, not the architecture name.
     spec = get_linear_attn_spec(hf_config)
-    if not ((spec is not None and spec.uses_mamba_radix_cache) or in_branch):
+    return (spec is not None and spec.uses_mamba_radix_cache) or in_branch
+
+
+@register_post_process
+def _mamba_radix_cache_resolution(view: Any) -> dict:
+    """Resolve hybrid-Mamba cache settings using the current page size and overlap policy."""
+    hf_config = model_config_of(view).hf_config
+    model_arch = hf_config.architectures[0]
+
+    if not routes_mamba_radix_cache(hf_config, model_arch):
         return {}
 
     if view.disable_radix_cache:
