@@ -14,6 +14,9 @@ from sglang.srt.eplb.expert_distribution import get_global_expert_distribution_r
 from sglang.srt.layers.layernorm import GemmaRMSNorm
 from sglang.srt.layers.logits_processor import LogitsProcessor
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
+from sglang.srt.layers.quantization.compressed_tensors.compressed_tensors import (
+    CompressedTensorsConfig,
+)
 from sglang.srt.layers.utils.common import add_prefix
 from sglang.srt.layers.vocab_parallel_embedding import ParallelLMHead
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
@@ -26,6 +29,19 @@ logger = logging.getLogger(__name__)
 
 
 class Qwen4ExpForCausalLMMTP(Qwen3_5ForCausalLMMTP):
+    @staticmethod
+    def own_quant_config(hf_config, quant_config):
+        quant_config = Qwen3_5ForCausalLMMTP.own_quant_config(hf_config, quant_config)
+        if not isinstance(
+            quant_config, CompressedTensorsConfig
+        ) or not quant_config._is_mxfp4_moe(layer_name="mtp.layers.0.mlp.experts"):
+            return quant_config
+        # The MXFP4 checkpoint stores the MTP routed experts in bf16 but does not
+        # list them in `ignore`.
+        draft_config = copy.copy(quant_config)
+        draft_config.ignore = [*quant_config.ignore, r"re:^mtp\..*mlp\.experts\..*"]
+        return draft_config
+
     def __init__(
         self,
         config: PretrainedConfig,

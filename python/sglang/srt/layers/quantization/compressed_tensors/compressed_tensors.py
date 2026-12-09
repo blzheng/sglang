@@ -268,6 +268,15 @@ class CompressedTensorsConfig(QuantizationConfig):
         from sglang.srt.layers.moe.fused_moe_triton import FusedMoE
 
         if isinstance(layer, FusedMoE):
+            if should_ignore_layer(
+                f"{prefix}.0.gate_proj",
+                ignore=self.ignore,
+                fused_mapping=self.packed_modules_mapping,
+            ):
+                return UnquantizedFusedMoEMethod(
+                    get_moe_runner_backend().is_flashinfer_trtllm(),
+                    get_moe_runner_backend().is_deep_gemm(),
+                )
             # Detect MXFP4 before the scheme-based path: MXFP4 uses a
             # dedicated FusedMoEMethodBase (Mxfp4MoEMethod) that already
             # handles all MoE backends, bypassing the scheme abstraction.
