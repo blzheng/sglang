@@ -244,28 +244,33 @@ class TestFusedRMSNormGated:
         weight: torch.Tensor,
         variance_epsilon: float = eps,
         gate: Optional[torch.Tensor] = None,
+        sigmoid_gate: bool = False,
     ) -> torch.Tensor:
         input_dtype = hidden_states.dtype
         hidden_states = hidden_states.to(torch.float32)
         variance = hidden_states.pow(2).mean(-1, keepdim=True)
+        gate_fn = torch.sigmoid if sigmoid_gate else torch.nn.functional.silu
         # Norm before gate
         hidden_states = hidden_states * torch.rsqrt(variance + variance_epsilon)
         hidden_states = weight * hidden_states.to(input_dtype)
-        hidden_states = hidden_states * torch.nn.functional.silu(gate.to(torch.float32))
+        hidden_states = hidden_states * gate_fn(gate.to(torch.float32))
 
         return hidden_states.to(input_dtype)
 
     @pytest.mark.parametrize("dtype", DTYPES, ids=DTYPE_IDS)
     @pytest.mark.parametrize("hidden_size", [64, 1024 + 13])
     @pytest.mark.parametrize("batch_size", [32, 121])
-    def test_fused_rmsnorm_gated(self, batch_size, hidden_size, dtype):
+    @pytest.mark.parametrize("sigmoid_gate", [False, True])
+    def test_fused_rmsnorm_gated(self, batch_size, hidden_size, dtype, sigmoid_gate):
         x = torch.randn([batch_size, hidden_size], dtype=dtype)
         x = make_non_contiguous(x)
         weight = torch.randn(hidden_size, dtype=dtype)
         gate = torch.randn([batch_size, hidden_size], dtype=dtype)
 
-        out = torch.ops.sgl_kernel.fused_rmsnorm_gated_cpu(x, weight, gate, eps)
-        ref_out = self._forward_native(x, weight, eps, gate)
+        out = torch.ops.sgl_kernel.fused_rmsnorm_gated_cpu(
+            x, weight, gate, eps, sigmoid_gate
+        )
+        ref_out = self._forward_native(x, weight, eps, gate, sigmoid_gate)
 
         atol = rtol = precision[ref_out.dtype]
         torch.testing.assert_close(ref_out, out, atol=atol, rtol=rtol)
