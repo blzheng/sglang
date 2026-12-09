@@ -1,3 +1,5 @@
+#include <vector>
+
 #include "common.h"
 #include "gemm.h"
 #include "vec.h"
@@ -1801,6 +1803,173 @@ void decode_attention_grouped_kernel_impl(
       output, attn_logits, sinks, batches, num_heads, head_size_v, num_kv_splits, l_stride1, l_stride2, has_sink);
 }  // GQA/MQA
 
+// QSA sparse attention: every query row attends to its own list of physical KV slots
+// (`slots`, [rows, topk], -1 = invalid) instead of a request's token table.
+// Same blocking/online-softmax scheme as the grouped decode kernel above; the per-row slot list
+// plays the role of `req_to_token + req_pool_id * max_context_len`.
+template <typename scalar_t, typename packed_t, typename index_t, int64_t BLOCK_N>
+void qsa_sparse_attention_kernel_impl(
+    scalar_t* __restrict__ output,
+    float* __restrict__ attn_logits,
+    const scalar_t* __restrict__ query,
+    const packed_t* __restrict__ k_buffer,
+    const packed_t* __restrict__ v_buffer,
+    const index_t* __restrict__ slots,
+    const int64_t* __restrict__ valid_lens,
+    int64_t rows,
+    int64_t num_heads,
+    int64_t num_heads_kv,
+    int64_t head_size,
+    int64_t head_size_v,
+    int64_t num_kv_splits,
+    int64_t topk,
+    int64_t q_strideM,
+    int64_t q_strideH,
+    int64_t k_strideN,
+    int64_t k_strideH,
+    int64_t v_strideN,
+    int64_t v_strideH,
+    float sm_scale,
+    int64_t max_total_num_tokens) {
+  using Vec = at::vec::Vectorized<float>;
+
+  constexpr int64_t kBLOCK_H = 16;
+  const int64_t BLOCK_H = std::min(4 * rows, kBLOCK_H);
+
+  const int64_t l_stride0 = num_heads * num_kv_splits * (head_size_v + 1);
+  const int64_t l_stride1 = num_kv_splits * (head_size_v + 1);
+  const int64_t l_stride2 = head_size_v + 1;
+
+  const int64_t num_groups = num_heads / num_heads_kv;
+  const int64_t num_blocks = div_up(num_groups, BLOCK_H);
+
+  at::parallel_for(0, rows * num_heads_kv * num_blocks * num_kv_splits, 0, [&](int64_t begin, int64_t end) {
+    int64_t bs{0}, head_kv_id{0}, block_id{0}, kv_id{0};
+    data_index_init(begin, bs, rows, head_kv_id, num_heads_kv, block_id, num_blocks, kv_id, num_kv_splits);
+
+    alignas(64) float s_i[kBLOCK_H * BLOCK_N];
+    float* __restrict__ s_delta = s_i;
+
+    alignas(64) float s_prime[kBLOCK_H];
+    alignas(64) float m_prime[kBLOCK_H];
+    alignas(64) float m_delta[kBLOCK_H];
+
+    for (int64_t i = begin; i < end; ++i) {
+      const int64_t h_start = head_kv_id * num_groups + block_id * BLOCK_H;
+      const int64_t h_end = head_kv_id * num_groups + std::min(block_id * BLOCK_H + BLOCK_H, num_groups);
+      const int64_t h_size = h_end - h_start;
+
+      const scalar_t* __restrict__ q_ptr = query + bs * q_strideM + h_start * q_strideH;
+
+      const int64_t seq_len_kv = valid_lens[bs];
+      const index_t* row_slots = slots + bs * topk;
+      const int64_t SPLIT_SIZE = div_up(seq_len_kv, num_kv_splits);
+      const int64_t kv_start = kv_id * SPLIT_SIZE;
+      const int64_t kv_end = std::min(kv_start + SPLIT_SIZE, seq_len_kv);
+
+      fill_stub(s_prime, 0.f, BLOCK_H);
+      fill_stub(m_prime, -std::numeric_limits<float>::infinity(), BLOCK_H);
+
+      float* __restrict__ v_prime = attn_logits + bs * l_stride0 + h_start * l_stride1 + kv_id * l_stride2;
+      for (int64_t h = 0; h < h_size; ++h) {
+        fill_stub(v_prime + h * l_stride1, 0.f, head_size_v);
+      }
+
+      for (int64_t n = kv_start; n < kv_end; n += BLOCK_N) {
+        int64_t n_size = std::min(BLOCK_N, kv_end - n);
+
+        index_gemm_kernel_nt<scalar_t, packed_t, index_t>(
+            /* A   */ q_ptr,
+            /* B   */ k_buffer + head_kv_id * k_strideH,
+            /* B_scale */ nullptr,
+            /* C   */ s_i,
+            /* ind */ row_slots + n,
+            /* scl */ sm_scale,
+            /* M   */ h_size,
+            /* N   */ n_size,
+            /* K   */ head_size,
+            /* lda */ q_strideH,
+            /* ldb */ k_strideN,
+            /* ldc */ BLOCK_N,
+            /* mtt */ max_total_num_tokens);
+
+        for (int64_t h = 0; h < h_size; ++h) {
+          float m_i = at::vec::reduce_all<float>(
+              [](Vec& x, Vec& y) { return at::vec::maximum(x, y); }, s_i + h * BLOCK_N, n_size);
+          m_i = std::max(m_i, m_prime[h]);
+
+          m_delta[h] = std::exp(m_prime[h] - m_i);
+
+          at::vec::map<float>(
+              [m_i](Vec x) { return (x - Vec(m_i)).exp_u20(); }, s_delta + h * BLOCK_N, s_i + h * BLOCK_N, n_size);
+
+          s_prime[h] *= m_delta[h];
+          s_prime[h] += at::vec::reduce_all<float>([](Vec& x, Vec& y) { return x + y; }, s_delta + h * BLOCK_N, n_size);
+
+          m_prime[h] = m_i;
+        }
+
+        index_gemm_kernel_nn<packed_t, index_t>(
+            /* A   */ s_delta,
+            /* B   */ v_buffer + head_kv_id * v_strideH,
+            /* B_scale */ nullptr,
+            /* C   */ v_prime,
+            /* ind */ row_slots + n,
+            /* scl */ m_delta,
+            /* M   */ h_size,
+            /* N   */ head_size_v,
+            /* K   */ n_size,
+            /* lda */ BLOCK_N,
+            /* ldb */ v_strideN,
+            /* ldc */ l_stride1,
+            /* mtt */ max_total_num_tokens);
+      }
+
+      if (kv_end > kv_start) {
+        for (int64_t h = 0; h < h_size; ++h) {
+          float s = 1 / s_prime[h];
+          at::vec::map<float>(
+              [s](Vec out) { return out * Vec(s); }, v_prime + h * l_stride1, v_prime + h * l_stride1, head_size_v);
+          (v_prime + h * l_stride1)[head_size_v] = m_prime[h] + std::log(s_prime[h]);
+        }
+      } else {
+        for (int64_t h = 0; h < h_size; ++h) {
+          (v_prime + h * l_stride1)[head_size_v] = -std::numeric_limits<float>::infinity();
+        }
+      }
+
+      data_index_step(bs, rows, head_kv_id, num_heads_kv, block_id, num_blocks, kv_id, num_kv_splits);
+    }
+  });
+
+  // merge kv splits; empty splits (logsumexp = -inf) are skipped, rows without any valid slot give zeros
+  at::parallel_for(0, rows * num_heads, 0, [&](int64_t begin, int64_t end) {
+    std::vector<float> tmp(head_size_v);
+    for (int64_t i = begin; i < end; ++i) {
+      float* __restrict__ acc = attn_logits + i * l_stride1;
+      float m_all = -std::numeric_limits<float>::infinity();
+      for (int64_t kv_id = 0; kv_id < num_kv_splits; ++kv_id) {
+        m_all = std::max(m_all, acc[kv_id * l_stride2 + head_size_v]);
+      }
+      scalar_t* out = output + i * head_size_v;
+      if (m_all == -std::numeric_limits<float>::infinity()) {
+        for (int64_t d = 0; d < head_size_v; ++d) out[d] = scalar_t(0);
+        continue;
+      }
+      float denom = 0.f;
+      std::fill(tmp.begin(), tmp.end(), 0.f);
+      for (int64_t kv_id = 0; kv_id < num_kv_splits; ++kv_id) {
+        const float* tv = acc + kv_id * l_stride2;
+        const float w = std::exp(tv[head_size_v] - m_all);
+        denom += w;
+        for (int64_t d = 0; d < head_size_v; ++d) tmp[d] += w * tv[d];
+      }
+      const float inv = 1.f / denom;
+      for (int64_t d = 0; d < head_size_v; ++d) out[d] = static_cast<scalar_t>(tmp[d] * inv);
+    }
+  });
+}
+
 }  // anonymous namespace
 
 // query:            [num_tokens, num_heads, head_size]
@@ -2065,4 +2234,88 @@ void decode_attention_cpu(
       });
     });
   });
+}
+
+/**
+ * \brief Sparse GQA attention where every query row attends to its own list of KV slots.
+ * \param query    [rows, num_heads, head_size], bf16/fp16.
+ * \param k_buffer [max_total_num_tokens, num_heads_kv, head_size], same dtype as query.
+ * \param v_buffer [max_total_num_tokens, num_heads_kv, head_size_v], same dtype as query.
+ * \param slots_in [rows, topk] int32 or int64 physical KV slots; -1 marks an invalid entry and
+ *                 every valid slot must be < max_total_num_tokens.
+ * \param sm_scale Softmax scale applied to q.k.
+ * \return [rows, num_heads, head_size_v]; rows without any valid slot are zero.
+ */
+at::Tensor qsa_sparse_attention_cpu(
+    at::Tensor& query, at::Tensor& k_buffer, at::Tensor& v_buffer, at::Tensor& slots_in, double sm_scale) {
+  CHECK_LAST_DIM_CONTIGUOUS_INPUT(query);
+  CHECK_LAST_DIM_CONTIGUOUS_INPUT(k_buffer);
+  CHECK_LAST_DIM_CONTIGUOUS_INPUT(v_buffer);
+  CHECK_DIM(3, query);
+  CHECK_DIM(3, k_buffer);
+  CHECK_DIM(3, v_buffer);
+  CHECK_DIM(2, slots_in);
+  CHECK_INPUT(slots_in);
+
+  const int64_t rows = query.size(0);
+  const int64_t num_heads = query.size(1);
+  const int64_t head_size = query.size(2);
+  const int64_t num_heads_kv = k_buffer.size(1);
+  const int64_t head_size_v = v_buffer.size(2);
+  const int64_t topk = slots_in.size(1);
+  CHECK_EQ(slots_in.size(0), rows);
+  CHECK_EQ(k_buffer.size(2), head_size);
+  TORCH_CHECK(num_heads % num_heads_kv == 0, "qsa: num_heads must be divisible by num_heads_kv");
+  TORCH_CHECK(k_buffer.scalar_type() == query.scalar_type(), "qsa: k_buffer must have the query dtype");
+  TORCH_CHECK(v_buffer.scalar_type() == query.scalar_type(), "qsa: v_buffer must have the query dtype");
+  const auto index_dtype = slots_in.scalar_type();
+  TORCH_CHECK(index_dtype == at::kInt || index_dtype == at::kLong, "qsa: expect slots to be int32 or int64");
+
+  auto output = at::zeros({rows, num_heads, head_size_v}, query.options());
+  if (rows == 0 || topk == 0) {
+    return output;
+  }
+
+  constexpr int BLOCK_N = 256;
+  // move valid entries to the front of each row
+  at::Tensor invalid = (slots_in < 0);
+  at::Tensor valid_lens = (~invalid).sum(1, /*keepdim=*/false, at::kLong).contiguous();
+  at::Tensor slots =
+      slots_in.gather(1, invalid.to(at::kChar).argsort(/*stable=*/true, 1, /*descending=*/false)).contiguous();
+
+  // use kv splits to occupy all threads when there are few rows
+  const int64_t max_splits = std::max<int64_t>(1, div_up<int64_t>(topk, BLOCK_N));
+  const int64_t num_kv_splits =
+      std::min<int64_t>(max_splits, std::max<int64_t>(1, div_up<int64_t>(at::get_num_threads(), rows * num_heads_kv)));
+  auto attn_logits = at::empty({rows, num_heads, num_kv_splits, head_size_v + 1}, query.options().dtype(at::kFloat));
+
+  AT_DISPATCH_REDUCED_FLOATING_TYPES(query.scalar_type(), "qsa_sparse_attention_kernel", [&] {
+    AT_DISPATCH_INDEX_TYPES(index_dtype, "qsa_sparse_attention_indices", [&] {
+      qsa_sparse_attention_kernel_impl<scalar_t, scalar_t, index_t, BLOCK_N>(
+          output.data_ptr<scalar_t>(),
+          attn_logits.data_ptr<float>(),
+          query.data_ptr<scalar_t>(),
+          k_buffer.data_ptr<scalar_t>(),
+          v_buffer.data_ptr<scalar_t>(),
+          slots.data_ptr<index_t>(),
+          valid_lens.data_ptr<int64_t>(),
+          rows,
+          num_heads,
+          num_heads_kv,
+          head_size,
+          head_size_v,
+          num_kv_splits,
+          topk,
+          query.stride(0),
+          query.stride(1),
+          k_buffer.stride(0),
+          k_buffer.stride(1),
+          v_buffer.stride(0),
+          v_buffer.stride(1),
+          static_cast<float>(sm_scale),
+          k_buffer.size(0));
+    });
+  });
+
+  return output;
 }

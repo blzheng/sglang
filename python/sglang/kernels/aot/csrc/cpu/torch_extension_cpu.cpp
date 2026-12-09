@@ -256,6 +256,9 @@ std::tuple<at::Tensor, at::Tensor> biased_grouped_topk_cpu(
     std::optional<at::Tensor> num_token_non_padded);
 
 // attention
+at::Tensor qsa_sparse_attention_cpu(
+    at::Tensor& query, at::Tensor& k_buffer, at::Tensor& v_buffer, at::Tensor& slots_in, double sm_scale);
+
 void decode_attention_cpu(
     at::Tensor& query,
     at::Tensor& k_cache,
@@ -850,6 +853,10 @@ TORCH_LIBRARY_FRAGMENT(sgl_kernel, m) {
       "Tensor loc, Tensor attn_logits, Tensor req_to_token, Tensor req_pool_indices, Tensor seq_lens, float sm_scale, "
       "float logit_cap, bool is_cross_attn, int sliding_window_size, Tensor? encoder_lens, Tensor? sinks) -> ()");
   m.impl("decode_attention_cpu", torch::kCPU, &decode_attention_cpu);
+
+  // qsa sparse attention
+  m.def("qsa_sparse_attention_cpu(Tensor query, Tensor k_buffer, Tensor v_buffer, Tensor slots, float sm_scale) -> Tensor");
+  m.impl("qsa_sparse_attention_cpu", torch::kCPU, &qsa_sparse_attention_cpu);
 
   // extend
   m.def(

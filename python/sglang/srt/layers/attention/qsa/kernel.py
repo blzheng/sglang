@@ -309,6 +309,17 @@ def gather_qsa_compressed_keys(
     output = compressed.new_empty((total_blocks, heads, dim))
     if total_blocks == 0:
         return output
+    if compressed.device.type == "cpu":
+        cu = cu_blocks.tolist()
+        for seq in range(len(cu) - 1):
+            count = min(cu[seq + 1], total_blocks) - cu[seq]
+            if count <= 0:
+                continue
+            first = token_slot_table[seq, : count * compress_ratio : compress_ratio]
+            output[cu[seq] : cu[seq] + count] = compressed[
+                torch.div(first.long(), compress_ratio, rounding_mode="floor")
+            ]
+        return output
     # Copy raw bytes: one kernel for every cache dtype (bf16 or FP8).
     row = heads * dim * compressed.element_size()
     assert compressed.is_contiguous() and row == triton.next_power_of_2(row)
@@ -405,6 +416,41 @@ def qsa_sparse_attention(
     )
 
 
+def _qsa_sparse_attention_cpu(
+    q: torch.Tensor,
+    k_cache: torch.Tensor,
+    v_cache: torch.Tensor,
+    token_slots: torch.Tensor,
+    scale: float,
+    row_chunk: int = 32,
+) -> torch.Tensor:
+    """Row-batched sparse GQA for CPU: gather the selected KV per chunk of rows and
+    run grouped matmuls (bf16 matmuls dispatch to AMX/oneDNN) instead of a per-row loop."""
+
+    rows, num_heads, head_dim = q.shape
+    kv_heads = k_cache.shape[1]
+    repeats = num_heads // kv_heads
+    output = torch.empty(
+        (rows, num_heads, v_cache.shape[-1]), dtype=q.dtype, device=q.device
+    )
+    for start in range(0, rows, row_chunk):
+        end = min(start + row_chunk, rows)
+        slots = token_slots[start:end].long()
+        valid = slots >= 0
+        safe = slots.clamp_min(0)
+        keys = k_cache[safe]
+        values = v_cache[safe]
+        n = end - start
+        qg = q[start:end].reshape(n, kv_heads, repeats, head_dim)
+        scores = torch.matmul(qg, keys.permute(0, 2, 3, 1)).float() * scale
+        scores = scores.masked_fill(~valid[:, None, None, :], float("-inf"))
+        probs = torch.softmax(scores, dim=-1)
+        probs = torch.nan_to_num(probs, nan=0.0).to(values.dtype)
+        out = torch.matmul(probs, values.permute(0, 2, 1, 3))
+        output[start:end] = out.reshape(n, num_heads, -1).to(q.dtype)
+    return output
+
+
 def qsa_sparse_attention_reference(
     q: torch.Tensor,
     k_cache: torch.Tensor,
@@ -415,6 +461,17 @@ def qsa_sparse_attention_reference(
     """Device-agnostic sparse GQA reference."""
 
     scale = softmax_scale or q.shape[-1] ** -0.5
+    if (
+        q.device.type == "cpu"
+        and q.dtype in (torch.bfloat16, torch.float16)
+        and k_cache.dtype == q.dtype
+        and v_cache.dtype == q.dtype
+    ):
+        return torch.ops.sgl_kernel.qsa_sparse_attention_cpu(
+            q.contiguous(), k_cache, v_cache, token_slots.contiguous(), scale
+        )
+    if q.device.type == "cpu" and q.dtype in (torch.bfloat16, torch.float32):
+        return _qsa_sparse_attention_cpu(q, k_cache, v_cache, token_slots, scale)
     outputs = []
     repeats = q.shape[1] // k_cache.shape[1]
     for row in range(q.shape[0]):
