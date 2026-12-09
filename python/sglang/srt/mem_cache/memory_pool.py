@@ -69,6 +69,7 @@ from sglang.srt.environ import envs
 from sglang.srt.layers.attention.dsa.utils import aiter_can_use_preshuffle_paged_mqa
 from sglang.srt.layers.dcp.layout import dsa_shards_index_k, maybe_dcp_kernel_indices
 from sglang.srt.layers.quantization.fp4_kv_cache_quant_method import (
+    MXFP4KVCacheMethod,
     UnquantizedKVCacheMethod,
 )
 from sglang.srt.layers.radix_attention import RadixAttention
@@ -2959,7 +2960,11 @@ class MHATokenToKVPool(KVCache, MHAKVView):
         ):
             return self.quant_method.dequantize_kv_tensor(
                 self.k_buffer[local_layer_id],
-                self.k_scale_buffer[local_layer_id],
+                (
+                    self.k_scale_buffer[local_layer_id]
+                    if self.k_scale_buffer is not None
+                    else None
+                ),
                 layer_id,
             )
         if self.store_dtype != self.dtype:
@@ -2983,7 +2988,11 @@ class MHATokenToKVPool(KVCache, MHAKVView):
         ):
             return self.quant_method.dequantize_kv_tensor(
                 self.v_buffer[local_layer_id],
-                self.v_scale_buffer[local_layer_id],
+                (
+                    self.v_scale_buffer[local_layer_id]
+                    if self.v_scale_buffer is not None
+                    else None
+                ),
                 layer_id,
             )
         if self.store_dtype != self.dtype:
@@ -3229,6 +3238,14 @@ class MHATokenToKVPool(KVCache, MHAKVView):
         self, layer_id: int
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         local_layer_id = layer_id - self.start_layer
+        if isinstance(self.quant_method, MXFP4KVCacheMethod):
+            # Scales are stored inline in each packed row.
+            return (
+                self.k_buffer[local_layer_id],
+                self.v_buffer[local_layer_id],
+                None,
+                None,
+            )
         if self.k_scale_buffer is None or self.v_scale_buffer is None:
             raise RuntimeError("Raw FP4 KV cache requested from a non-FP4 KV pool.")
         k_scale = self.k_scale_buffer[local_layer_id]
@@ -4715,11 +4732,13 @@ class HybridLinearKVPool(KVCache):
             )
 
     def get_v_head_dim(self):
+        full = self.full_kv_pool
+        if getattr(full, "is_quantized_kv_cache", False):
+            # Reading a packed pool's value buffer would dequantize a whole layer.
+            return full.get_v_head_dim()
         # Use start_layer to handle pipeline parallelism where layer 0
         # may not be present in this stage's buffer.
-        return self.full_kv_pool.get_value_buffer(self.full_kv_pool.start_layer).shape[
-            -1
-        ]
+        return full.get_value_buffer(full.start_layer).shape[-1]
 
     def set_mla_kv_buffer(
         self,

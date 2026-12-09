@@ -1010,6 +1010,101 @@ class FP4E4M3Block16KVCacheMethod(KVCacheQuantMethodBase):
         return head_num * per_head * num_layers * 2 * kv_size
 
 
+class MXFP4KVCacheMethod(KVCacheQuantMethodBase):
+    """OCP MXFP4 (E2M1 + one UE8M0 scale per 32 elements) with the scales
+    inline: each head is one 144-byte ``uint8`` row (see
+    ``sglang.kernels.ops.quantization.mxfp4_kv_cache``), the layout the XPU
+    QSA sparse attention reads directly. There is no separate scale buffer."""
+
+    name = "mxfp4"
+    SCALE_BLOCK_SIZE = 32
+
+    def __init__(
+        self,
+        num_layers: Optional[int] = None,
+        device: Optional[str] = None,
+        page_size: Optional[int] = None,
+    ):
+        pass
+
+    def create_buffers(
+        self, size: int, head_num: int, head_dim: int, layer_num: int, device: str
+    ) -> dict:
+        from sglang.kernels.ops.quantization.mxfp4_kv_cache import mxfp4_kv_row_bytes
+
+        row_bytes = mxfp4_kv_row_bytes(head_dim)
+
+        def buffers():
+            return [
+                torch.zeros(
+                    (size, head_num, row_bytes), dtype=torch.uint8, device=device
+                )
+                for _ in range(layer_num)
+            ]
+
+        return {
+            "k_buffer": buffers(),
+            "v_buffer": buffers(),
+            "k_scale_buffer": None,
+            "v_scale_buffer": None,
+            "dq_k_buffer": None,
+            "dq_v_buffer": None,
+            "store_dtype": torch.uint8,
+        }
+
+    def quantize_and_store(
+        self,
+        k_buffer,
+        v_buffer,
+        k_scale_buffer,
+        v_scale_buffer,
+        loc,
+        cache_k,
+        cache_v,
+        k_scale=None,
+        v_scale=None,
+        native_k_scale_buffer=None,
+        native_v_scale_buffer=None,
+    ) -> None:
+        from sglang.kernels.ops.quantization.mxfp4_kv_cache import store_kv_mxfp4
+
+        store_kv_mxfp4(cache_k, cache_v, loc, k_buffer, v_buffer)
+
+    def dequantize_kv_tensor(
+        self,
+        fp4_tensor: Tensor,
+        scales: Optional[Tensor],
+        layer_id: int,
+        dtype: Optional[torch.dtype] = None,
+    ) -> Tensor:
+        from sglang.kernels.ops.quantization.mxfp4_kv_cache import (
+            dequantize_kv_mxfp4,
+        )
+
+        return dequantize_kv_mxfp4(fp4_tensor, dtype or _BF16)
+
+    def dequantize_prev_kv(
+        self,
+        k_fp4: Tensor,
+        k_scales: Optional[Tensor],
+        v_fp4: Tensor,
+        v_scales: Optional[Tensor],
+        layer_id: int,
+    ) -> tuple[Tensor, Tensor]:
+        return (
+            self.dequantize_kv_tensor(k_fp4, None, layer_id),
+            self.dequantize_kv_tensor(v_fp4, None, layer_id),
+        )
+
+    def compute_cell_size(
+        self, head_num: int, head_dim: int, num_layers: int, kv_size: int
+    ) -> int:
+        from sglang.kernels.ops.quantization.mxfp4_kv_cache import mxfp4_kv_row_bytes
+
+        row_bytes = mxfp4_kv_row_bytes(head_dim)
+        return head_num * row_bytes * num_layers * 2 * kv_size
+
+
 # Registry: method name -> attention access rules.
 _PREFILL = KVCacheAttentionPhase.PREFILL
 _DECODE = KVCacheAttentionPhase.DECODE
@@ -1020,6 +1115,7 @@ _ANY_BACKEND = KVCacheBackendMatcher(any_backend=True)
 _NVFP4_SCALE = "nvfp4"
 _FP4_MX_SCALE = "fp4_mx_block16"
 _FP4_E4M3_SCALE = "fp4_e4m3_block16"
+_MXFP4_SCALE = "mxfp4"
 _FP8_E4M3 = torch.float8_e4m3fn
 _TORCH_FP4 = getattr(torch, "float4_e2m1fn_x2", None)
 _BF16 = torch.bfloat16
@@ -1110,6 +1206,12 @@ KV_CACHE_ATTENTION_ACCESS_REGISTRY: dict[str, tuple[KVCacheAttentionAccess, ...]
         _plain(_PREFILL, _ANY_BACKEND, _FP4_E4M3_SCALE, _BF16),
         _plain(_DECODE, _ANY_BACKEND, _FP4_E4M3_SCALE, _BF16),
     ),
+    # The XPU QSA backend reads the packed rows directly; any other reader
+    # gets them dequantized to BF16.
+    MXFP4KVCacheMethod.name: (
+        _plain(_PREFILL, _ANY_BACKEND, _MXFP4_SCALE, _BF16),
+        _plain(_DECODE, _ANY_BACKEND, _MXFP4_SCALE, _BF16),
+    ),
 }
 
 
@@ -1119,6 +1221,7 @@ KV_CACHE_QUANT_REGISTRY: dict[str, type[KVCacheQuantMethodBase]] = {
     "nvfp4": NVFP4KVCacheMethod,
     "fp4_mx_block16": FP4MXBlock16KVCacheMethod,
     "fp4_e4m3_block16": FP4E4M3Block16KVCacheMethod,
+    "mxfp4": MXFP4KVCacheMethod,
 }
 
 
@@ -1132,17 +1235,11 @@ def resolve_kv_cache_quant(kv_cache_dtype) -> Optional[str]:
         ):
             raise ValueError(
                 "FP4 KV cache storage dtype does not identify the recipe. "
-                "Pass the explicit --kv-cache-dtype value: 'nvfp4', 'fp4_mx_block16' "
-                "or 'fp4_e4m3_block16'."
+                "Pass the explicit --kv-cache-dtype value: 'nvfp4', 'fp4_mx_block16', "
+                "'fp4_e4m3_block16' or 'mxfp4'."
             )
         return None
 
-    if kv_cache_dtype == "mxfp4":
-        raise ValueError(
-            "--kv-cache-dtype=mxfp4 is reserved for true MXFP4 block-size-32 "
-            "semantics. Use --kv-cache-dtype=fp4_mx_block16 for the current "
-            "block-size-16 FP4 KV recipe."
-        )
     if kv_cache_dtype in KV_CACHE_QUANT_REGISTRY:
         return kv_cache_dtype
     return None
