@@ -299,8 +299,13 @@ def adjust_config_with_unaligned_cpu_tp(
         "intermediate_size_mlp",
         "shared_expert_intermediate_size",
     ]:
+        padding_size = intermediate_padding_size
+        if moe_intermediate_attr == "moe_intermediate_size":
+            # The AMX MoE kernels need a per-rank intermediate size that is a multiple
+            # of 64 (packed mxfp4 w2 has IC = intermediate / 2, which must be % 32).
+            padding_size = max(padding_size, tp_size * 64)
         model_config = update_intermediate_size(
-            model_config, moe_intermediate_attr, intermediate_padding_size
+            model_config, moe_intermediate_attr, padding_size
         )
 
     if model_config.hf_config.model_type == "muse_glimmer":
