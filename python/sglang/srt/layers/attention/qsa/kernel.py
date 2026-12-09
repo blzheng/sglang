@@ -398,7 +398,10 @@ def qsa_sparse_attention(
     token_slots: torch.Tensor,
     softmax_scale: Optional[float] = None,
 ) -> torch.Tensor:
-    """Torch reference for sparse GQA over physical token slots."""
+    """Torch reference for sparse GQA over physical token slots.
+
+    K/V caches are ``[slots, kv_heads, head_dim]`` in q's dtype, or ``uint8
+    [slots, kv_heads, 144]`` MXFP4 rows (``--kv-cache-dtype mxfp4``)."""
 
     if q.ndim != 3 or k_cache.ndim != 3 or v_cache.ndim != 3:
         raise ValueError("q, k_cache and v_cache must be rank-3 tensors")
@@ -407,13 +410,91 @@ def qsa_sparse_attention(
             "token slots must be [query_tokens, selected_tokens], got "
             f"{token_slots.shape}"
         )
-    if q.shape[-1] != k_cache.shape[-1] or q.shape[-1] != v_cache.shape[-1]:
+    mxfp4 = _is_mxfp4_kv(q, k_cache, v_cache)
+    if not mxfp4 and (
+        q.shape[-1] != k_cache.shape[-1] or q.shape[-1] != v_cache.shape[-1]
+    ):
         raise ValueError("Q/K/V head dimensions must match")
     if q.shape[1] % k_cache.shape[1] != 0:
         raise ValueError("query heads must be divisible by KV heads")
+    if mxfp4:
+        return qsa_sparse_attention_chunked(
+            q, k_cache, v_cache, token_slots, softmax_scale
+        )
     return qsa_sparse_attention_reference(
         q, k_cache, v_cache, token_slots, softmax_scale
     )
+
+
+def _is_mxfp4_kv(q, k_cache, v_cache) -> bool:
+    from sglang.kernels.ops.quantization.mxfp4_kv_cache import (
+        MXFP4_KV_HEAD_DIM,
+        MXFP4_KV_ROW_BYTES,
+    )
+
+    if k_cache.dtype != torch.uint8:
+        return False
+    if not (
+        v_cache.dtype == torch.uint8
+        and k_cache.shape[-1] == v_cache.shape[-1] == MXFP4_KV_ROW_BYTES
+        and q.shape[-1] == MXFP4_KV_HEAD_DIM
+    ):
+        raise ValueError(
+            "uint8 K/V caches must be MXFP4 rows [..., 144] for 256-dim heads, got "
+            f"K {tuple(k_cache.shape)}, V {tuple(v_cache.shape)} {v_cache.dtype}, "
+            f"q {tuple(q.shape)}"
+        )
+    return True
+
+
+# Query rows per step of the chunked path: bounds the gathered K/V to
+# rows * top-k * kv_heads * head_dim elements each.
+_QSA_CHUNK_ROWS = 128
+
+
+def qsa_sparse_attention_chunked(
+    q: torch.Tensor,
+    k_cache: torch.Tensor,
+    v_cache: torch.Tensor,
+    token_slots: torch.Tensor,
+    softmax_scale: Optional[float] = None,
+    rows_per_chunk: int = _QSA_CHUNK_ROWS,
+) -> torch.Tensor:
+    """Chunked sparse GQA with fp32 scores; rows without a valid slot give zeros.
+    MXFP4 caches are dequantized row by row as they are gathered."""
+
+    scale = softmax_scale or q.shape[-1] ** -0.5
+    rows, q_heads, head_dim = q.shape
+    kv_heads = k_cache.shape[1]
+    groups = q_heads // kv_heads
+    if k_cache.dtype == torch.uint8:
+        from sglang.kernels.ops.quantization.mxfp4_kv_cache import (
+            dequantize_kv_mxfp4,
+        )
+
+        def gather(cache, slots):
+            return dequantize_kv_mxfp4(cache[slots], torch.float32)
+
+    else:
+
+        def gather(cache, slots):
+            return cache[slots].float()
+
+    output = torch.empty_like(q)
+    for start in range(0, rows, rows_per_chunk):
+        end = min(start + rows_per_chunk, rows)
+        slots = token_slots[start:end].long()
+        valid = slots >= 0
+        safe = slots.clamp(min=0)
+        keys = gather(k_cache, safe)  # [r, t, kv_heads, d]
+        values = gather(v_cache, safe)
+        query = q[start:end].float().view(end - start, kv_heads, groups, head_dim)
+        scores = torch.einsum("rkgd,rtkd->rkgt", query, keys) * scale
+        scores.masked_fill_(~valid[:, None, None, :], float("-inf"))
+        probs = torch.nan_to_num(torch.softmax(scores, dim=-1), nan=0.0)
+        out = torch.einsum("rkgt,rtkd->rkgd", probs, values)
+        output[start:end] = out.reshape(end - start, q_heads, -1).to(q.dtype)
+    return output
 
 
 def _qsa_sparse_attention_cpu(
@@ -498,5 +579,6 @@ __all__ = [
     "triton_expand_qsa_block_indices",
     "qsa_fast_topk",
     "qsa_sparse_attention",
+    "qsa_sparse_attention_chunked",
     "qsa_sparse_attention_reference",
 ]

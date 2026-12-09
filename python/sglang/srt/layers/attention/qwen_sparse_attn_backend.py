@@ -56,6 +56,7 @@ from sglang.srt.layers.cp.utils import (
 )
 from sglang.srt.layers.quantization.fp4_kv_cache_quant_method import (
     FP4E4M3Block16KVCacheMethod,
+    MXFP4KVCacheMethod,
 )
 from sglang.srt.mem_cache.memory_pool import HybridLinearKVPool, MHATokenToKVPool
 from sglang.srt.mem_cache.page_interleave_pool import PageInterleaveKVPoolMixin
@@ -1604,6 +1605,15 @@ class QwenSparseAttnBackend(AttentionBackend):
         k, v, k_scales, v_scales = kv.view.get_raw_kv_buffer(kv.view_layer_id)
         return k, v, (k_scales.view(torch.uint8), v_scales.view(torch.uint8))
 
+    def _slot_kv_cache(self, layer_id):
+        """K/V caches for slot-addressed sparse attention: MXFP4 pools hand over
+        their packed uint8 rows instead of a dequantized copy of the layer."""
+        kv = self.token_to_kv_pool.layer_router.read(layer_id)
+        if isinstance(getattr(kv.view, "quant_method", None), MXFP4KVCacheMethod):
+            k, v, _, _ = kv.view.get_raw_kv_buffer(kv.view_layer_id)
+            return k, v
+        return kv.key(), kv.value()
+
     def _can_defer_block_expansion(self, forward_mode):
         return (
             self._fused_kv_pool_eligible
@@ -1768,18 +1778,12 @@ class QwenSparseAttnBackend(AttentionBackend):
         if _is_npu or not q.is_cuda:
             metadata = self._resolve_metadata(forward_batch)
             slots = self._logical_to_physical(topk_indices, metadata)
-            pool = self.token_to_kv_pool
             if _is_npu:
                 attention = _npu_sparse_attention
             else:
                 attention = qsa_sparse_attention
-            output = attention(
-                q,
-                pool.layer_router.read(layer.layer_id).key(),
-                pool.layer_router.read(layer.layer_id).value(),
-                slots,
-                layer.scaling,
-            )
+            k_cache, v_cache = self._slot_kv_cache(layer.layer_id)
+            output = attention(q, k_cache, v_cache, slots, layer.scaling)
             return self._pad_extend_output(output, num_output_rows)
 
         topk_indices = topk_indices.to(torch.int32).contiguous()
@@ -2425,8 +2429,7 @@ class QwenSparseAttnBackend(AttentionBackend):
         pool = self.token_to_kv_pool
         fp4_kv = self._fp4_kv(layer.layer_id)
         if fp4_kv is None:
-            k_buffer = pool.layer_router.read(layer.layer_id).key()
-            v_buffer = pool.layer_router.read(layer.layer_id).value()
+            k_buffer, v_buffer = self._slot_kv_cache(layer.layer_id)
             kv_scales = None
         else:
             k_buffer, v_buffer, kv_scales = fp4_kv
