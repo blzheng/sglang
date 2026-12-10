@@ -904,6 +904,9 @@ class QwenSparseAttnBackend(AttentionBackend):
                     sequence_lengths=sequence_lengths,
                     token_slot_table=token_slot_table,
                 )
+                # Its width grows by one every compressed page; keep it
+                # symbolic so torch.compile does not recompile per page.
+                torch._dynamo.maybe_mark_dynamic(decode_page_table, 1)
             pending_ring_slots = build_pending_ring_slots(
                 token_to_batch_idx=token_to_batch_idx,
                 req_pool_indices=row_req_pool_indices,
