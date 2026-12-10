@@ -1151,8 +1151,21 @@ class CPUGraphRunner:
         self.dp_size = get_parallel().num_dp_ranks
         self.pp_size = get_parallel().pp_size
 
-        self.capture_forward_mode = ForwardMode.DECODE
-        self.capture_hidden_mode = self.return_hidden_states_mode
+        spec_config = get_spec()
+        self.is_target_verify_runner = (
+            not model_runner.spec_algorithm.is_none()
+            and not model_runner.is_draft_worker
+        )
+        if self.is_target_verify_runner:
+            # With speculative decoding the target decodes via TARGET_VERIFY
+            # with a fixed number of draft tokens per request.
+            self.capture_forward_mode = ForwardMode.TARGET_VERIFY
+            self.captured_req_width = spec_config.speculative_num_draft_tokens
+            self.capture_hidden_mode = CaptureHiddenMode.FULL
+        else:
+            self.capture_forward_mode = ForwardMode.DECODE
+            self.captured_req_width = 1
+            self.capture_hidden_mode = self.return_hidden_states_mode
         self._prefill_graph_model = self._get_prefill_graph_model()
         self._prefill_uses_eager_logits_tail = (
             self._prefill_graph_model is not self.model_runner.model
@@ -1178,9 +1191,6 @@ class CPUGraphRunner:
             self._prefill_forward_dispatcher = _install_prefill_forward_dispatcher(
                 self._prefill_graph_model
             )
-        # Static capture width: CPU graphs are decode-only.
-        self.captured_req_width = 1
-
         assert not get_lora().enable_lora, "CPUGraphRunner does not support LoRA yet."
         assert not self.enable_two_batch_overlap, (
             "CPUGraphRunner does not support two batch overlap yet."
@@ -1194,9 +1204,9 @@ class CPUGraphRunner:
         assert not self.require_gathered_buffer, (
             "CPUGraphRunner does not support gathered buffer yet."
         )
-        assert model_runner.spec_algorithm.is_none(), (
-            "CPUGraphRunner does not support speculative inference yet."
-        )
+        assert model_runner.spec_algorithm.is_none() or (
+            self.is_target_verify_runner and spec_config.speculative_eagle_topk == 1
+        ), "CPUGraphRunner supports speculative decoding only for the target model with topk=1."
 
         assert self.dp_size == 1, "CPUGraphRunner does not support DP yet."
         assert self.pp_size == 1, "CPUGraphRunner does not support PP yet."
@@ -1372,9 +1382,10 @@ class CPUGraphRunner:
         return bool(forward_batch.encoder_lens.max() == 0)
 
     def can_run_graph(self, forward_batch: ForwardBatch):
-        if forward_batch.forward_mode.is_extend():
-            return self._can_run_prefill_graph(forward_batch)
-
+        if forward_batch.forward_mode != self.capture_forward_mode:
+            if forward_batch.forward_mode.is_extend():
+                return self._can_run_prefill_graph(forward_batch)
+            return False
         if forward_batch.return_hidden_states_before_norm:
             return False
         if self.capture_hidden_mode < forward_batch.capture_hidden_mode:
@@ -1874,6 +1885,10 @@ class CPUGraphRunner:
         self.model_runner.attn_backend.init_forward_metadata(captured_forward_batch)
         return captured_forward_batch
 
+    def load_batch(self, forward_batch: ForwardBatch) -> None:
+        """No-op: speculative verify calls this before execute(); the CPU graph
+        copies the live batch into its captured buffers in prepare_replay."""
+
     def execute(
         self,
         forward_batch: ForwardBatch,
@@ -1881,7 +1896,10 @@ class CPUGraphRunner:
         **kwargs,
     ) -> Union[LogitsProcessorOutput, PPProxyTensors]:
         with cpu_graph_patch_boundary_classes():
-            if forward_batch.forward_mode.is_extend():
+            if (
+                forward_batch.forward_mode != self.capture_forward_mode
+                and forward_batch.forward_mode.is_extend()
+            ):
                 return self._execute_prefill_graph(
                     forward_batch, pp_proxy_tensors=pp_proxy_tensors, **kwargs
                 )
@@ -1968,12 +1986,8 @@ class CPUGraphRunner:
     def get_spec_info(self, num_tokens: int):
         spec_info = None
         spec_config = get_spec()
-        speculative_algorithm = (
-            spec_config.speculative_algorithm if spec_config is not None else None
-        )
-        if speculative_algorithm is not None and (
-            speculative_algorithm.is_eagle() or speculative_algorithm.is_standalone()
-        ):
+        speculative_algorithm = self.model_runner.spec_algorithm
+        if speculative_algorithm.is_eagle() or speculative_algorithm.is_standalone():
             from sglang.srt.speculative.eagle_info import EagleVerifyInput
 
             if self.model_runner.is_draft_worker:

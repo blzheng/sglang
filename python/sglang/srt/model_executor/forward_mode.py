@@ -98,7 +98,7 @@ class ForwardMode(IntEnum):
         )
 
     def is_cpu_graph(self):
-        return self == ForwardMode.DECODE
+        return self == ForwardMode.DECODE or self == ForwardMode.TARGET_VERIFY
 
     def is_extend_without_speculative(self):
         return self.is_extend() and not self.is_target_verify()

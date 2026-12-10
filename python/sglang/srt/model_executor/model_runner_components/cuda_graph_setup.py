@@ -794,6 +794,8 @@ def capture_decode_graph(
     if getattr(model_runner, "device", None) == "cpu":
         if not get_flags().capture.enable_torch_compile:
             return no_capture
+        if model_runner.is_draft_worker:
+            return no_capture
         if (
             not hasattr(model_runner, "_uses_cpu_graph_attention_backend")
             or not model_runner._uses_cpu_graph_attention_backend()
