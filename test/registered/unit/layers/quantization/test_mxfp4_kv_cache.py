@@ -6,6 +6,7 @@ from sglang.kernels.ops.quantization.mxfp4_kv_cache import (
     MXFP4_KV_ROW_BYTES,
     dequantize_kv_mxfp4,
     quantize_kv_mxfp4_reference,
+    store_kv_mxfp4,
 )
 from sglang.srt.layers.attention.qsa.kernel import (
     qsa_sparse_attention,
@@ -68,6 +69,31 @@ class TestMXFP4KVCacheRows(CustomTestCase):
         bound = groups.abs().amax(-1, keepdim=True) / 3
         err = (out.reshape_as(groups) - groups).abs()
         self.assertTrue(torch.all(err <= bound + 1e-6))
+
+
+class TestMXFP4CpuStore(CustomTestCase):
+    def test_cpu_kernel_matches_reference(self):
+        import sgl_kernel  # noqa: F401
+
+        torch.manual_seed(0)
+        for dtype in (torch.bfloat16, torch.float16):
+            k = (torch.randn(7, 2, 256) * 4).to(dtype)
+            v = (torch.randn(7, 2, 256) * 0.1).to(dtype)
+            k[1].zero_()
+            loc = torch.tensor([3, 0, -1, 9, 5, 6, 1], dtype=torch.int32)
+            kc = torch.full((10, 2, 144), 7, dtype=torch.uint8)
+            vc = kc.clone()
+            store_kv_mxfp4(k, v, loc, kc, vc)
+            valid = loc >= 0
+            slots = loc[valid].long()
+            self.assertTrue(
+                torch.equal(kc[slots], quantize_kv_mxfp4_reference(k[valid]))
+            )
+            self.assertTrue(
+                torch.equal(vc[slots], quantize_kv_mxfp4_reference(v[valid]))
+            )
+            untouched = torch.tensor([2, 4, 7, 8])
+            self.assertTrue((kc[untouched] == 7).all())
 
 
 class TestMXFP4SparseAttentionFallback(CustomTestCase):

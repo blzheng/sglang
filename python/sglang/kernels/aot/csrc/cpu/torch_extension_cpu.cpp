@@ -262,6 +262,7 @@ std::tuple<at::Tensor, at::Tensor> biased_grouped_topk_cpu(
 at::Tensor qsa_sparse_attention_cpu(
     at::Tensor& query, at::Tensor& k_buffer, at::Tensor& v_buffer, at::Tensor& slots_in, double sm_scale);
 
+void store_kv_mxfp4_cpu(at::Tensor& src, at::Tensor& loc, at::Tensor& cache);
 at::Tensor qsa_topk_cpu(at::Tensor& logits, at::Tensor& starts, at::Tensor& lengths, int64_t topk);
 
 at::Tensor qsa_expand_block_indices_cpu(
@@ -873,6 +874,8 @@ TORCH_LIBRARY_FRAGMENT(sgl_kernel, m) {
   m.impl("qsa_sparse_attention_cpu", torch::kCPU, &qsa_sparse_attention_cpu);
 
   // qsa indexer selection
+  m.def("store_kv_mxfp4_cpu(Tensor src, Tensor loc, Tensor(a!) cache) -> ()");
+  m.impl("store_kv_mxfp4_cpu", torch::kCPU, &store_kv_mxfp4_cpu);
   m.def("qsa_topk_cpu(Tensor logits, Tensor starts, Tensor lengths, int topk) -> Tensor");
   m.impl("qsa_topk_cpu", torch::kCPU, &qsa_topk_cpu);
   m.def(

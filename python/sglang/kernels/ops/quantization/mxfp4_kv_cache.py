@@ -151,6 +151,15 @@ def store_kv_mxfp4(
             f"cache {tuple(k_cache.shape)} {k_cache.dtype}"
         )
     if not cache_k.is_cuda and not cache_k.is_xpu:
+        if cache_k.is_cpu and cache_k.dtype in (
+            torch.bfloat16,
+            torch.float16,
+            torch.float32,
+        ):
+            loc64 = loc.to(torch.int64).contiguous()
+            torch.ops.sgl_kernel.store_kv_mxfp4_cpu(cache_k, loc64, k_cache)
+            torch.ops.sgl_kernel.store_kv_mxfp4_cpu(cache_v, loc64, v_cache)
+            return
         valid = loc >= 0
         slots = loc[valid].long()
         k_cache[slots] = quantize_kv_mxfp4_reference(cache_k[:num_tokens][valid])
