@@ -7,7 +7,11 @@ import torch
 from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
 from sglang.srt.layers.radix_attention import AttentionType
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
-from sglang.srt.mem_cache.memory_pool import KVWriteLoc, window_write_locs
+from sglang.srt.mem_cache.memory_pool import (
+    HybridLinearKVPool,
+    KVWriteLoc,
+    window_write_locs,
+)
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.runtime_context import get_parallel, get_spec
 
@@ -46,10 +50,13 @@ class IntelAMXAttnBackend(AttentionBackend):
 
         # The first layer that holds KV: not every layer does (a hybrid
         # linear-attention model's recurrent layers keep state elsewhere).
-        layer_id = model_runner.token_to_kv_pool.layer_router.layer_ids()[0]
-        self.v_head_dim = model_runner.token_to_kv_pool.get_value_buffer(
-            layer_id
-        ).shape[-1]
+        pool = model_runner.token_to_kv_pool
+        if isinstance(pool, HybridLinearKVPool):
+            # Handles packed (mxfp4) pools without dequantizing a whole layer.
+            self.v_head_dim = pool.get_v_head_dim()
+        else:
+            layer_id = pool.layer_router.layer_ids()[0]
+            self.v_head_dim = pool.get_value_buffer(layer_id).shape[-1]
         self.decode_attention_fwd = torch.ops.sgl_kernel.decode_attention_cpu
         self.extend_attention_fwd = torch.ops.sgl_kernel.extend_attention_cpu
 
