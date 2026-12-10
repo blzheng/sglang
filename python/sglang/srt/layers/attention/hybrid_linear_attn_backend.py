@@ -1519,6 +1519,9 @@ class HybridLinearAttnBackend(AttentionBackend):
     def get_cpu_graph_seq_len_fill_value(self):
         return self.full_attn_backend.get_cpu_graph_seq_len_fill_value()
 
+    def builds_cpu_graph_metadata_from_batch(self) -> bool:
+        return self.full_attn_backend.builds_cpu_graph_metadata_from_batch()
+
     def forward_decode(
         self,
         layer: RadixAttention,

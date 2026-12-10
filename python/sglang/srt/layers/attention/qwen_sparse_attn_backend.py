@@ -1543,6 +1543,20 @@ class QwenSparseAttnBackend(AttentionBackend):
     def get_cuda_graph_seq_len_fill_value(self):
         return 1
 
+    def get_cpu_graph_seq_len_fill_value(self):
+        return 1
+
+    def init_cpu_graph_state(self, max_bs: int, max_num_tokens: int) -> None:
+        # Metadata is rebuilt from the captured ForwardBatch on every replay.
+        pass
+
+    def init_forward_metadata_capture_cpu_graph(self, *args, **kwargs) -> None:
+        # The runner calls init_forward_metadata(forward_batch) right after.
+        pass
+
+    def builds_cpu_graph_metadata_from_batch(self) -> bool:
+        return True
+
     def _resolve_metadata(self, forward_batch) -> QwenSparseAttnMetadata:
         if self.forward_metadata is None:
             self.init_forward_metadata(forward_batch)

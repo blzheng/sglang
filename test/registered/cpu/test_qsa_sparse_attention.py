@@ -172,5 +172,52 @@ class TestGroupedGemmaRMSNorm(CustomTestCase):
         torch.testing.assert_close(out.float(), ref.float(), atol=1e-2, rtol=1e-2)
 
 
+class TestCompileFakeOps(CustomTestCase):
+    def test_fake_shapes_match_real(self):
+        from torch._subclasses.fake_tensor import FakeTensorMode
+
+        from sglang.srt.model_executor.cpu_graph_runner import register_fake_ops
+
+        register_fake_ops(1)
+        op = torch.ops.sgl_kernel
+        cases = [
+            (
+                op.qsa_topk_cpu,
+                (
+                    torch.randn(3, 100),
+                    torch.zeros(3, dtype=torch.int32),
+                    torch.full((3,), 100, dtype=torch.int32),
+                    16,
+                ),
+            ),
+            (
+                op.qsa_expand_block_indices_cpu,
+                (
+                    torch.randint(0, 5, (3, 8), dtype=torch.int32),
+                    torch.arange(3),
+                    torch.full((3,), 50, dtype=torch.int32),
+                    4,
+                    32,
+                ),
+            ),
+            (
+                op.qsa_sparse_attention_cpu,
+                (
+                    torch.randn(2, 4, 256, dtype=torch.bfloat16),
+                    torch.randint(0, 255, (10, 1, 144), dtype=torch.uint8),
+                    torch.randint(0, 255, (10, 1, 144), dtype=torch.uint8),
+                    torch.zeros(2, 8, dtype=torch.int32),
+                    0.1,
+                ),
+            ),
+        ]
+        for fn, args in cases:
+            real = fn(*args)
+            with FakeTensorMode(allow_non_fake_inputs=True):
+                fake = fn(*[a.clone() if torch.is_tensor(a) else a for a in args])
+            self.assertEqual(real.shape, fake.shape)
+            self.assertEqual(real.dtype, fake.dtype)
+
+
 if __name__ == "__main__":
     unittest.main()

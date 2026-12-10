@@ -366,6 +366,10 @@ class AttentionBackend(ABC):
         """
         raise NotImplementedError()
 
+    def builds_cpu_graph_metadata_from_batch(self) -> bool:
+        """True if CPU graph capture must build metadata from the ForwardBatch."""
+        return False
+
     def get_cuda_graph_seq_len_fill_value(self):
         """Get the fill value for padded seq lens. Typically, it is 0 or 1."""
         raise NotImplementedError()

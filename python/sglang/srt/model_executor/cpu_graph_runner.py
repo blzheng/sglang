@@ -584,6 +584,9 @@ def register_fake_ops(tp_size: int):
         "multimodal_rotary_embedding_cpu",
         "apply_multidimensional_rope_cpu",
         "store_cache_cpu",
+        "fused_qk_norm_cpu",
+        "store_kv_mxfp4_cpu",
+        "copy_all_layer_kv_cache_cpu",
     ]
     for op in none_return_ops:
 
@@ -603,6 +606,8 @@ def register_fake_ops(tp_size: int):
         "gemma_rmsnorm_cpu",
         "gemma3_rmsnorm_cpu",
         "gemma4_rmsnorm_cpu",
+        "grouped_gemma_rmsnorm_cpu",
+        "fused_scale_shift_cpu",
     ]:
 
         @register_cpu_compile_fake(op)
@@ -1052,6 +1057,33 @@ def register_fake_ops(tp_size: int):
         c_out = bias.shape[0] if bias is not None else weight.shape[0]
         # CPU conv3d is a patch-embedding GEMM whose D/H/W output is one.
         return x.new_empty((x.shape[0], c_out))
+
+    @register_cpu_compile_fake("qsa_topk_cpu")
+    def _(logits, starts, lengths, topk):
+        return logits.new_empty((logits.shape[0], topk), dtype=torch.int32)
+
+    @register_cpu_compile_fake("qsa_expand_block_indices_cpu")
+    def _(block_indices, query_positions, seq_lens, compress_ratio, token_topk):
+        return block_indices.new_empty(
+            (block_indices.shape[0], token_topk + compress_ratio - 1)
+        )
+
+    @register_cpu_compile_fake("qsa_sparse_attention_cpu")
+    def _(query, k_buffer, v_buffer, slots, sm_scale):
+        # MXFP4 rows are uint8 [.., 144] and always dequantize to head_dim 256.
+        head_size_v = 256 if v_buffer.dtype == torch.uint8 else v_buffer.shape[-1]
+        return query.new_empty((query.shape[0], query.shape[1], head_size_v))
+
+    @register_cpu_compile_fake("murmur_hash32_cpu")
+    def _(seed, positions, col_indices):
+        return seed.new_empty((seed.shape[0], col_indices.shape[0]), dtype=torch.uint32)
+
+    @register_cpu_compile_fake("per_token_quant_fp8_cpu")
+    def _(input):
+        return (
+            torch.empty_like(input, dtype=torch.float8_e4m3fn),
+            input.new_empty((input.shape[0],), dtype=torch.float32),
+        )
 
     _CPU_COMPILE_FAKE_OPS_REGISTERED = True
 
@@ -1528,6 +1560,8 @@ class CPUGraphRunner:
                     forward_batch.forward_mode,
                     forward_batch.spec_info,
                 )
+                if self.model_runner.attn_backend.builds_cpu_graph_metadata_from_batch():
+                    self.model_runner.attn_backend.init_forward_metadata(forward_batch)
                 if mark_dynamic:
                     self._mark_dynamic_decode_inputs(forward_batch)
                 with torch.no_grad():
