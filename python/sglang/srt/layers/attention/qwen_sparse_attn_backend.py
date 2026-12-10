@@ -807,6 +807,9 @@ class QwenSparseAttnBackend(AttentionBackend):
             token_slot_table = self.req_to_token[
                 row_req_pool_indices.long(), :max_length
             ].to(torch.int32)
+            # The table width follows the longest sequence; keep it symbolic so
+            # torch.compile does not recompile on every decode step.
+            torch._dynamo.maybe_mark_dynamic(token_slot_table, 1)
             token_to_batch_idx = torch.arange(
                 sequence_lengths.numel(),
                 device=sequence_lengths.device,
@@ -823,6 +826,9 @@ class QwenSparseAttnBackend(AttentionBackend):
             token_slot_table = self.req_to_token[
                 row_req_pool_indices.long(), :max_length
             ].to(torch.int32)
+            # The table width follows the longest sequence; keep it symbolic so
+            # torch.compile does not recompile on every decode step.
+            torch._dynamo.maybe_mark_dynamic(token_slot_table, 1)
             positions = forward_batch.positions
             num_position_tokens = (
                 positions.shape[-1] if positions.ndim == 2 else positions.numel()

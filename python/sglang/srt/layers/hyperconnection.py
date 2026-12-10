@@ -12,9 +12,27 @@ from sglang.srt.layers.hc_mix_flydsl import (
     flydsl_hc_mix_weights_supported,
     weight_cache_key,
 )
-from sglang.srt.utils import is_npu
+from sglang.srt.utils import is_cpu, is_npu
 
 _is_npu = is_npu()
+_is_cpu = is_cpu()
+
+
+def _compile_unless_tracing(fn):
+    """torch.compile fn for eager callers; inline it when already being traced.
+
+    A nested torch.compile is guarded per layer on parameter identity under
+    inductor freezing and recompiles for every layer, so on CPU the function
+    is inlined into the outer compile (CPU graph runner) or run eagerly.
+    """
+    compiled = torch.compile(fn, disable=_is_npu or _is_cpu)
+
+    def wrapper(*args, **kwargs):
+        if torch.compiler.is_compiling():
+            return fn(*args, **kwargs)
+        return compiled(*args, **kwargs)
+
+    return wrapper
 
 
 @lru_cache(None)
@@ -230,8 +248,8 @@ class GatedResidual(nn.Module):
         # Disable torch.compile on NPU; NPU graph capture remains unchanged.
         # TODO: Re-enable after both fresh-cache and cached-restart tests pass
         # on NPU with compatible dependencies.
-        self._mix_compute = torch.compile(_mix_compute, disable=_is_npu)
-        self._combine_compute = torch.compile(_combine_compute, disable=_is_npu)
+        self._mix_compute = _compile_unless_tracing(_mix_compute)
+        self._combine_compute = _compile_unless_tracing(_combine_compute)
 
     def _flydsl_mix_ok(self) -> bool:
         if self._mix_flydsl_ok is None:
