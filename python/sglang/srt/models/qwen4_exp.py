@@ -5,9 +5,8 @@ import os
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from functools import partial
-from typing import Any, Iterable, List, Optional, Set, Tuple, Union
+from typing import Any, Iterable, List, NamedTuple, Optional, Set, Tuple, Union
 
-import msgspec
 import sympy
 import torch
 import torch.nn.functional as F
@@ -324,7 +323,8 @@ def _get_processed_token_count(
     return processed_tokens
 
 
-class _PLEBatch(msgspec.Struct, frozen=True):
+# A NamedTuple (not msgspec.Struct) so torch.compile can build it in-graph.
+class _PLEBatch(NamedTuple):
     mode: ForwardMode
     use_decode_fast_path: bool
     physical_tokens: int
