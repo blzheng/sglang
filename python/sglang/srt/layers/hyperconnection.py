@@ -75,6 +75,13 @@ class GroupedGemmaRMSNorm(nn.Module):
             return grouped_gemma_rmsnorm(
                 x, self.weight, self._jit_group_size, self.variance_epsilon
             )
+        if x.device.type == "cpu" and x.dtype in (torch.bfloat16, torch.float16):
+            return torch.ops.sgl_kernel.grouped_gemma_rmsnorm_cpu(
+                x.reshape(-1, x.shape[-1]).contiguous(),
+                self.weight,
+                self.group_size or x.shape[-1],
+                self.variance_epsilon,
+            ).view(x.shape)
         input_dtype = x.dtype
         x_float = x.float()
         if self.group_size is None:

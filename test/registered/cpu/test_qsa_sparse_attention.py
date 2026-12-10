@@ -151,5 +151,26 @@ class TestQSAIndexerSelection(CustomTestCase):
         self.assertTrue(torch.equal(got, expect))
 
 
+class TestGroupedGemmaRMSNorm(CustomTestCase):
+    def test_matches_torch_reference(self):
+        rows, groups, group_size, eps = 5, 4, 2560, 1e-6
+        x = torch.randn(rows, groups * group_size, dtype=torch.bfloat16) * 3
+        weight = torch.randn(groups * group_size) * 0.1
+        out = torch.ops.sgl_kernel.grouped_gemma_rmsnorm_cpu(x, weight, group_size, eps)
+        xg = x.float().reshape(rows, groups, group_size)
+        ref = xg * torch.rsqrt(xg.pow(2).mean(-1, keepdim=True) + eps)
+        ref = (ref.flatten(-2) * (1.0 + weight)).to(torch.bfloat16)
+        torch.testing.assert_close(out.float(), ref.float(), atol=2e-2, rtol=1e-2)
+
+    def test_odd_group_size_tail(self):
+        x = torch.randn(3, 2 * 75, dtype=torch.float16)
+        weight = torch.randn(150)
+        out = torch.ops.sgl_kernel.grouped_gemma_rmsnorm_cpu(x, weight, 75, 1e-6)
+        xg = x.float().reshape(3, 2, 75)
+        ref = (xg * torch.rsqrt(xg.pow(2).mean(-1, keepdim=True) + 1e-6)).flatten(-2)
+        ref = (ref * (1.0 + weight)).to(torch.float16)
+        torch.testing.assert_close(out.float(), ref.float(), atol=1e-2, rtol=1e-2)
+
+
 if __name__ == "__main__":
     unittest.main()
