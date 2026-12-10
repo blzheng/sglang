@@ -1,3 +1,5 @@
+#include <cstring>
+#include <type_traits>
 #include <vector>
 
 #include "common.h"
@@ -1803,10 +1805,35 @@ void decode_attention_grouped_kernel_impl(
       output, attn_logits, sinks, batches, num_heads, head_size_v, num_kv_splits, l_stride1, l_stride2, has_sink);
 }  // GQA/MQA
 
+// MXFP4 KV row: 128 bytes of E2M1 codes (two per byte, even element in the low nibble), 8 UE8M0
+// scales (one per 32 elements, 0 means zero) and 8 padding bytes.
+constexpr int64_t kMxfp4HeadDim = 256;
+constexpr int64_t kMxfp4RowBytes = 144;
+
+template <typename scalar_t>
+inline void qsa_dequant_mxfp4_row(const uint8_t* __restrict__ row, scalar_t* __restrict__ out) {
+  static constexpr float kLut[16] = {
+      0.f, 0.5f, 1.f, 1.5f, 2.f, 3.f, 4.f, 6.f, -0.f, -0.5f, -1.f, -1.5f, -2.f, -3.f, -4.f, -6.f};
+  for (int64_t g = 0; g < kMxfp4HeadDim / 32; ++g) {
+    const uint32_t code = row[128 + g];
+    const uint32_t bits = code << 23;
+    float scale;
+    std::memcpy(&scale, &bits, sizeof(float));
+    const uint8_t* __restrict__ src = row + g * 16;
+    scalar_t* __restrict__ dst = out + g * 32;
+    for (int64_t i = 0; i < 16; ++i) {
+      dst[2 * i] = static_cast<scalar_t>(kLut[src[i] & 0xF] * scale);
+      dst[2 * i + 1] = static_cast<scalar_t>(kLut[src[i] >> 4] * scale);
+    }
+  }
+}
+
 // QSA sparse attention: every query row attends to its own list of physical KV slots
 // (`slots`, [rows, topk], -1 = invalid) instead of a request's token table.
 // Same blocking/online-softmax scheme as the grouped decode kernel above; the per-row slot list
 // plays the role of `req_to_token + req_pool_id * max_context_len`.
+// With packed_t = uint8_t the K/V rows are 144-byte MXFP4 rows (see qsa_dequant_mxfp4_row) that are
+// dequantized into a per-thread bf16/fp16 block before the shared gemm kernels run.
 template <typename scalar_t, typename packed_t, typename index_t, int64_t BLOCK_N>
 void qsa_sparse_attention_kernel_impl(
     scalar_t* __restrict__ output,
@@ -1850,6 +1877,18 @@ void qsa_sparse_attention_kernel_impl(
     alignas(64) float s_i[kBLOCK_H * BLOCK_N];
     float* __restrict__ s_delta = s_i;
 
+    constexpr bool kMxfp4 = std::is_same_v<packed_t, uint8_t>;
+    using kv_t = std::conditional_t<kMxfp4, scalar_t, packed_t>;
+    std::vector<kv_t> k_deq, v_deq;
+    std::vector<index_t> iota;
+    if constexpr (kMxfp4) {
+      k_deq.resize(BLOCK_N * head_size);
+      v_deq.resize(BLOCK_N * head_size_v);
+      iota.resize(BLOCK_N);
+      for (int64_t j = 0; j < BLOCK_N; ++j)
+        iota[j] = static_cast<index_t>(j);
+    }
+
     alignas(64) float s_prime[kBLOCK_H];
     alignas(64) float m_prime[kBLOCK_H];
     alignas(64) float m_delta[kBLOCK_H];
@@ -1878,18 +1917,41 @@ void qsa_sparse_attention_kernel_impl(
       for (int64_t n = kv_start; n < kv_end; n += BLOCK_N) {
         int64_t n_size = std::min(BLOCK_N, kv_end - n);
 
-        index_gemm_kernel_nt<scalar_t, packed_t, index_t>(
+        const kv_t* k_src;
+        const kv_t* v_src;
+        const index_t* gemm_ind;
+        int64_t ldk = k_strideN, ldv = v_strideN;
+        if constexpr (kMxfp4) {
+          for (int64_t j = 0; j < n_size; ++j) {
+            const int64_t slot = row_slots[n + j];
+            qsa_dequant_mxfp4_row<scalar_t>(
+                k_buffer + slot * k_strideN + head_kv_id * k_strideH, k_deq.data() + j * head_size);
+            qsa_dequant_mxfp4_row<scalar_t>(
+                v_buffer + slot * v_strideN + head_kv_id * v_strideH, v_deq.data() + j * head_size_v);
+          }
+          k_src = k_deq.data();
+          v_src = v_deq.data();
+          gemm_ind = iota.data();
+          ldk = head_size;
+          ldv = head_size_v;
+        } else {
+          k_src = k_buffer + head_kv_id * k_strideH;
+          v_src = v_buffer + head_kv_id * v_strideH;
+          gemm_ind = row_slots + n;
+        }
+
+        index_gemm_kernel_nt<scalar_t, kv_t, index_t>(
             /* A   */ q_ptr,
-            /* B   */ k_buffer + head_kv_id * k_strideH,
+            /* B   */ k_src,
             /* B_scale */ nullptr,
             /* C   */ s_i,
-            /* ind */ row_slots + n,
+            /* ind */ gemm_ind,
             /* scl */ sm_scale,
             /* M   */ h_size,
             /* N   */ n_size,
             /* K   */ head_size,
             /* lda */ q_strideH,
-            /* ldb */ k_strideN,
+            /* ldb */ ldk,
             /* ldc */ BLOCK_N,
             /* mtt */ max_total_num_tokens);
 
@@ -1909,18 +1971,18 @@ void qsa_sparse_attention_kernel_impl(
           m_prime[h] = m_i;
         }
 
-        index_gemm_kernel_nn<packed_t, index_t>(
+        index_gemm_kernel_nn<kv_t, index_t>(
             /* A   */ s_delta,
-            /* B   */ v_buffer + head_kv_id * v_strideH,
+            /* B   */ v_src,
             /* B_scale */ nullptr,
             /* C   */ v_prime,
-            /* ind */ row_slots + n,
+            /* ind */ gemm_ind,
             /* scl */ m_delta,
             /* M   */ h_size,
             /* N   */ head_size_v,
             /* K   */ n_size,
             /* lda */ BLOCK_N,
-            /* ldb */ v_strideN,
+            /* ldb */ ldv,
             /* ldc */ l_stride1,
             /* mtt */ max_total_num_tokens);
       }
@@ -1953,7 +2015,8 @@ void qsa_sparse_attention_kernel_impl(
       }
       scalar_t* out = output + i * head_size_v;
       if (m_all == -std::numeric_limits<float>::infinity()) {
-        for (int64_t d = 0; d < head_size_v; ++d) out[d] = scalar_t(0);
+        for (int64_t d = 0; d < head_size_v; ++d)
+          out[d] = scalar_t(0);
         continue;
       }
       float denom = 0.f;
@@ -1962,10 +2025,12 @@ void qsa_sparse_attention_kernel_impl(
         const float* tv = acc + kv_id * l_stride2;
         const float w = std::exp(tv[head_size_v] - m_all);
         denom += w;
-        for (int64_t d = 0; d < head_size_v; ++d) tmp[d] += w * tv[d];
+        for (int64_t d = 0; d < head_size_v; ++d)
+          tmp[d] += w * tv[d];
       }
       const float inv = 1.f / denom;
-      for (int64_t d = 0; d < head_size_v; ++d) out[d] = static_cast<scalar_t>(tmp[d] * inv);
+      for (int64_t d = 0; d < head_size_v; ++d)
+        out[d] = static_cast<scalar_t>(tmp[d] * inv);
     }
   });
 }
@@ -2239,8 +2304,10 @@ void decode_attention_cpu(
 /**
  * \brief Sparse GQA attention where every query row attends to its own list of KV slots.
  * \param query    [rows, num_heads, head_size], bf16/fp16.
- * \param k_buffer [max_total_num_tokens, num_heads_kv, head_size], same dtype as query.
- * \param v_buffer [max_total_num_tokens, num_heads_kv, head_size_v], same dtype as query.
+ * \param k_buffer [max_total_num_tokens, num_heads_kv, head_size], same dtype as query; or uint8
+ *                 [max_total_num_tokens, num_heads_kv, 144] MXFP4 rows (head_size 256).
+ * \param v_buffer [max_total_num_tokens, num_heads_kv, head_size_v], same dtype as query; or uint8
+ *                 MXFP4 rows like k_buffer.
  * \param slots_in [rows, topk] int32 or int64 physical KV slots; -1 marks an invalid entry and
  *                 every valid slot must be < max_total_num_tokens.
  * \param sm_scale Softmax scale applied to q.k.
@@ -2261,13 +2328,22 @@ at::Tensor qsa_sparse_attention_cpu(
   const int64_t num_heads = query.size(1);
   const int64_t head_size = query.size(2);
   const int64_t num_heads_kv = k_buffer.size(1);
-  const int64_t head_size_v = v_buffer.size(2);
+  const bool mxfp4 = k_buffer.scalar_type() == at::kByte;
+  const int64_t head_size_v = mxfp4 ? kMxfp4HeadDim : v_buffer.size(2);
   const int64_t topk = slots_in.size(1);
   CHECK_EQ(slots_in.size(0), rows);
-  CHECK_EQ(k_buffer.size(2), head_size);
   TORCH_CHECK(num_heads % num_heads_kv == 0, "qsa: num_heads must be divisible by num_heads_kv");
-  TORCH_CHECK(k_buffer.scalar_type() == query.scalar_type(), "qsa: k_buffer must have the query dtype");
-  TORCH_CHECK(v_buffer.scalar_type() == query.scalar_type(), "qsa: v_buffer must have the query dtype");
+  if (mxfp4) {
+    TORCH_CHECK(v_buffer.scalar_type() == at::kByte, "qsa: mxfp4 needs uint8 k and v buffers");
+    TORCH_CHECK(
+        head_size == kMxfp4HeadDim && k_buffer.size(2) == kMxfp4RowBytes && v_buffer.size(2) == kMxfp4RowBytes,
+        "qsa: mxfp4 rows must be 144 bytes for 256-dim heads");
+    CHECK_EQ(v_buffer.size(1), num_heads_kv);
+  } else {
+    CHECK_EQ(k_buffer.size(2), head_size);
+    TORCH_CHECK(k_buffer.scalar_type() == query.scalar_type(), "qsa: k_buffer must have the query dtype");
+    TORCH_CHECK(v_buffer.scalar_type() == query.scalar_type(), "qsa: v_buffer must have the query dtype");
+  }
   const auto index_dtype = slots_in.scalar_type();
   TORCH_CHECK(index_dtype == at::kInt || index_dtype == at::kLong, "qsa: expect slots to be int32 or int64");
 
@@ -2291,29 +2367,37 @@ at::Tensor qsa_sparse_attention_cpu(
 
   AT_DISPATCH_REDUCED_FLOATING_TYPES(query.scalar_type(), "qsa_sparse_attention_kernel", [&] {
     AT_DISPATCH_INDEX_TYPES(index_dtype, "qsa_sparse_attention_indices", [&] {
-      qsa_sparse_attention_kernel_impl<scalar_t, scalar_t, index_t, BLOCK_N>(
-          output.data_ptr<scalar_t>(),
-          attn_logits.data_ptr<float>(),
-          query.data_ptr<scalar_t>(),
-          k_buffer.data_ptr<scalar_t>(),
-          v_buffer.data_ptr<scalar_t>(),
-          slots.data_ptr<index_t>(),
-          valid_lens.data_ptr<int64_t>(),
-          rows,
-          num_heads,
-          num_heads_kv,
-          head_size,
-          head_size_v,
-          num_kv_splits,
-          topk,
-          query.stride(0),
-          query.stride(1),
-          k_buffer.stride(0),
-          k_buffer.stride(1),
-          v_buffer.stride(0),
-          v_buffer.stride(1),
-          static_cast<float>(sm_scale),
-          k_buffer.size(0));
+      auto run = [&](auto kv_tag) {
+        using kv_t = decltype(kv_tag);
+        qsa_sparse_attention_kernel_impl<scalar_t, kv_t, index_t, BLOCK_N>(
+            output.data_ptr<scalar_t>(),
+            attn_logits.data_ptr<float>(),
+            query.data_ptr<scalar_t>(),
+            k_buffer.data_ptr<kv_t>(),
+            v_buffer.data_ptr<kv_t>(),
+            slots.data_ptr<index_t>(),
+            valid_lens.data_ptr<int64_t>(),
+            rows,
+            num_heads,
+            num_heads_kv,
+            head_size,
+            head_size_v,
+            num_kv_splits,
+            topk,
+            query.stride(0),
+            query.stride(1),
+            k_buffer.stride(0),
+            k_buffer.stride(1),
+            v_buffer.stride(0),
+            v_buffer.stride(1),
+            static_cast<float>(sm_scale),
+            k_buffer.size(0));
+      };
+      if (mxfp4) {
+        run(uint8_t{});
+      } else {
+        run(scalar_t{});
+      }
     });
   });
 

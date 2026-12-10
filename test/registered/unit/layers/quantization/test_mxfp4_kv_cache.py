@@ -90,6 +90,20 @@ class TestMXFP4SparseAttentionFallback(CustomTestCase):
         )
         torch.testing.assert_close(out.float(), ref.float(), atol=2e-3, rtol=0)
 
+    def test_cpu_kernel_multi_block_and_empty_rows(self):
+        torch.manual_seed(1)
+        rows, kv_heads, slots, topk = 3, 1, 700, 600
+        q = torch.randn(rows, 8, 256, dtype=torch.bfloat16)
+        k_rows = quantize_kv_mxfp4_reference(torch.randn(slots, kv_heads, 256))
+        v_rows = quantize_kv_mxfp4_reference(torch.randn(slots, kv_heads, 256))
+        token_slots = torch.randint(0, slots, (rows, topk), dtype=torch.int32)
+        token_slots[0, ::3] = -1
+        token_slots[2] = -1
+        out = qsa_sparse_attention(q, k_rows, v_rows, token_slots, 0.0625)
+        ref = qsa_sparse_attention_chunked(q, k_rows, v_rows, token_slots, 0.0625)
+        torch.testing.assert_close(out.float(), ref.float(), atol=3e-3, rtol=0)
+        self.assertEqual(out[2].abs().max().item(), 0.0)
+
     def test_rejects_non_mxfp4_uint8_cache(self):
         q = torch.randn(1, 8, 256, dtype=torch.bfloat16)
         cache = torch.zeros(4, 1, 128, dtype=torch.uint8)

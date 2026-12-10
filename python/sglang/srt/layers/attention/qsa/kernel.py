@@ -417,6 +417,14 @@ def qsa_sparse_attention(
         raise ValueError("Q/K/V head dimensions must match")
     if q.shape[1] % k_cache.shape[1] != 0:
         raise ValueError("query heads must be divisible by KV heads")
+    if mxfp4 and q.device.type == "cpu" and q.dtype in (torch.bfloat16, torch.float16):
+        return torch.ops.sgl_kernel.qsa_sparse_attention_cpu(
+            q.contiguous(),
+            k_cache,
+            v_cache,
+            token_slots.contiguous(),
+            softmax_scale or q.shape[-1] ** -0.5,
+        )
     if mxfp4:
         return qsa_sparse_attention_chunked(
             q, k_cache, v_cache, token_slots, softmax_scale
