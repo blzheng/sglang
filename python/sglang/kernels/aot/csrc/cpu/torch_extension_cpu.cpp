@@ -260,6 +260,15 @@ std::tuple<at::Tensor, at::Tensor> biased_grouped_topk_cpu(
 at::Tensor qsa_sparse_attention_cpu(
     at::Tensor& query, at::Tensor& k_buffer, at::Tensor& v_buffer, at::Tensor& slots_in, double sm_scale);
 
+at::Tensor qsa_topk_cpu(at::Tensor& logits, at::Tensor& starts, at::Tensor& lengths, int64_t topk);
+
+at::Tensor qsa_expand_block_indices_cpu(
+    at::Tensor& block_indices,
+    at::Tensor& query_positions,
+    at::Tensor& seq_lens,
+    int64_t compress_ratio,
+    int64_t token_topk);
+
 void decode_attention_cpu(
     at::Tensor& query,
     at::Tensor& k_cache,
@@ -858,6 +867,14 @@ TORCH_LIBRARY_FRAGMENT(sgl_kernel, m) {
   // qsa sparse attention
   m.def("qsa_sparse_attention_cpu(Tensor query, Tensor k_buffer, Tensor v_buffer, Tensor slots, float sm_scale) -> Tensor");
   m.impl("qsa_sparse_attention_cpu", torch::kCPU, &qsa_sparse_attention_cpu);
+
+  // qsa indexer selection
+  m.def("qsa_topk_cpu(Tensor logits, Tensor starts, Tensor lengths, int topk) -> Tensor");
+  m.impl("qsa_topk_cpu", torch::kCPU, &qsa_topk_cpu);
+  m.def(
+      "qsa_expand_block_indices_cpu(Tensor block_indices, Tensor query_positions, Tensor seq_lens, int "
+      "compress_ratio, int token_topk) -> Tensor");
+  m.impl("qsa_expand_block_indices_cpu", torch::kCPU, &qsa_expand_block_indices_cpu);
 
   // extend
   m.def(

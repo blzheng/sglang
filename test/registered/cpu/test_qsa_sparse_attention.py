@@ -101,5 +101,55 @@ class TestQSASparseAttention(CustomTestCase):
         self.assertTrue(torch.equal(s, before))
 
 
+class TestQSAIndexerSelection(CustomTestCase):
+    def test_topk_matches_torch_topk_sets(self):
+        rows, width, topk = 7, 3000, 512
+        logits = torch.randn(rows, width)
+        starts = torch.randint(0, 100, (rows,), dtype=torch.int32)
+        lengths = torch.tensor([0, 5, 512, 513, 1000, 2000, 2900], dtype=torch.int32)
+        out = torch.ops.sgl_kernel.qsa_topk_cpu(logits, starts, lengths, topk)
+        self.assertEqual(out.shape, (rows, topk))
+        for r in range(rows):
+            n, s = int(lengths[r]), int(starts[r])
+            width_r = min(n, topk)
+            expect = torch.topk(logits[r, s : s + n], width_r).indices if n else None
+            got = out[r][out[r] >= 0].long()
+            self.assertEqual(got.numel(), width_r)
+            if n:
+                self.assertEqual(set(got.tolist()), set(expect.tolist()))
+            self.assertTrue(torch.all(out[r, width_r:] == -1))
+
+    def test_topk_ignores_neg_inf_outside_window(self):
+        logits = torch.full((1, 40), float("-inf"))
+        logits[0, 10:30] = torch.arange(20, dtype=torch.float32)
+        out = torch.ops.sgl_kernel.qsa_topk_cpu(
+            logits,
+            torch.tensor([10], dtype=torch.int32),
+            torch.tensor([20], dtype=torch.int32),
+            4,
+        )
+        self.assertEqual(out[0].tolist(), [16, 17, 18, 19])
+
+    def test_expand_matches_torch_reference(self):
+        from sglang.srt.layers.attention.qsa.kernel import (
+            torch_expand_qsa_block_indices,
+        )
+
+        ratio, token_topk, rows = 4, 2048, 9
+        block_topk = (token_topk + ratio - 1) // ratio
+        blocks = torch.randint(0, 900, (rows, block_topk), dtype=torch.int32)
+        blocks[0, 100:] = -1
+        blocks[3, ::2] = -1
+        positions = torch.randint(0, 3600, (rows,), dtype=torch.int64)
+        seq_lens = positions + 1 + torch.randint(0, 3, (rows,), dtype=torch.int64)
+        got = torch.ops.sgl_kernel.qsa_expand_block_indices_cpu(
+            blocks, positions, seq_lens, ratio, token_topk
+        )
+        expect = torch_expand_qsa_block_indices(
+            blocks, positions, seq_lens, ratio, token_topk
+        )
+        self.assertTrue(torch.equal(got, expect))
+
+
 if __name__ == "__main__":
     unittest.main()

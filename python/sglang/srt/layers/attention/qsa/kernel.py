@@ -79,7 +79,10 @@ def qsa_fast_topk(
             f"supported values are {supported_topk}"
         )
 
-    # CPU/reference path mirrors the CUDA operator's fixed-width, relative output.
+    if logits.device.type == "cpu" and logits.dtype == torch.float32:
+        return torch.ops.sgl_kernel.qsa_topk_cpu(logits, starts, lengths, topk)
+
+    # Reference path mirrors the CUDA operator's fixed-width, relative output.
     output = torch.full(
         (logits.shape[0], topk),
         -1,
@@ -379,6 +382,14 @@ def expand_qsa_block_indices(
             block_indices.contiguous(),
             query_positions.to(device=block_indices.device).contiguous(),
             sequence_lengths.to(device=block_indices.device).contiguous(),
+            compress_ratio,
+            token_topk,
+        )
+    if block_indices.device.type == "cpu" and block_indices.dtype == torch.int32:
+        return torch.ops.sgl_kernel.qsa_expand_block_indices_cpu(
+            block_indices.contiguous(),
+            query_positions,
+            sequence_lengths,
             compress_ratio,
             token_topk,
         )
