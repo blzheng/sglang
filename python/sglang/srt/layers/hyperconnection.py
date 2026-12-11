@@ -18,6 +18,11 @@ _is_npu = is_npu()
 _is_cpu = is_cpu()
 
 
+_HC_ACT_SILU = 1
+_HC_ACT_SIGMOID = 2
+_HC_ACT_TWO_SIGMOID = 3
+
+
 def _compile_unless_tracing(fn):
     """torch.compile fn for eager callers; inline it when already being traced.
 
@@ -177,6 +182,7 @@ class GatedResidual(nn.Module):
             self._mix_flydsl_weights = None
             self._mix_flydsl_weight_key = None
 
+        self._cpu_packed = False
         self._gate_stream = None
         if use_combine:
             self.block_inject_weight = nn.Linear(
@@ -213,12 +219,34 @@ class GatedResidual(nn.Module):
             input_mix_weight_up: torch.Tensor,
             hc: int,
             hs: int,
+            cpu_packed: bool,
         ) -> torch.Tensor:
-            input_mix_weight = F.silu(
-                F.linear(hyper_input_normed, input_mix_weight_down) / hc
-            )
-            input_mix_weight = F.linear(input_mix_weight, input_mix_weight_up)
-            input_mix_weight = torch.sigmoid(input_mix_weight)
+            if cpu_packed:
+                lowrank = input_mix_weight_up.shape[1]
+                input_mix_weight = torch.ops.sgl_kernel.hc_linear_cpu(
+                    hyper_input_normed,
+                    input_mix_weight_down,
+                    lowrank,
+                    _HC_ACT_SILU,
+                    1.0 / hc,
+                )
+                input_mix_weight = torch.ops.sgl_kernel.hc_linear_cpu(
+                    input_mix_weight,
+                    input_mix_weight_up,
+                    hc * hs,
+                    _HC_ACT_SIGMOID,
+                    1.0,
+                )
+            else:
+                input_mix_weight = F.silu(
+                    F.linear(hyper_input_normed, input_mix_weight_down) / hc
+                )
+                input_mix_weight = F.linear(input_mix_weight, input_mix_weight_up)
+                input_mix_weight = torch.sigmoid(input_mix_weight)
+            if cpu_packed and not torch.compiler.is_compiling():
+                return torch.ops.sgl_kernel.hc_mix_apply_cpu(
+                    input_mix_weight.contiguous(), hyper_input_normed.contiguous(), hc
+                )
             input_mix_weight = input_mix_weight.unflatten(-1, (hc, hs))
             output = (
                 input_mix_weight * hyper_input_normed.unflatten(-1, (hc, hs))
@@ -232,11 +260,27 @@ class GatedResidual(nn.Module):
             block_inject_weight: torch.Tensor,
             hc: int,
             hs: int,
+            cpu_packed: bool,
         ) -> torch.Tensor:
             R = residual.unflatten(-1, (hc, hs))
-            block_inject_weight_out = 2 * torch.sigmoid(
-                F.linear(normed_residual, block_inject_weight) / hc
-            )
+            if cpu_packed:
+                block_inject_weight_out = torch.ops.sgl_kernel.hc_linear_cpu(
+                    normed_residual,
+                    block_inject_weight,
+                    hc,
+                    _HC_ACT_TWO_SIGMOID,
+                    1.0 / hc,
+                )
+            else:
+                block_inject_weight_out = 2 * torch.sigmoid(
+                    F.linear(normed_residual, block_inject_weight) / hc
+                )
+            if cpu_packed and not torch.compiler.is_compiling():
+                return torch.ops.sgl_kernel.hc_combine_apply_cpu(
+                    block_output.contiguous(),
+                    residual.contiguous(),
+                    block_inject_weight_out.contiguous(),
+                )
             injection = block_output.unsqueeze(-2) * block_inject_weight_out.unsqueeze(
                 -1
             )
@@ -250,6 +294,19 @@ class GatedResidual(nn.Module):
         # on NPU with compatible dependencies.
         self._mix_compute = _compile_unless_tracing(_mix_compute)
         self._combine_compute = _compile_unless_tracing(_combine_compute)
+
+    def pack_cpu_weights(self) -> None:
+        """Repack the HC linear weights in place for hc_linear_cpu (CPU only)."""
+        if not _is_cpu:
+            return
+        for name in ("input_mix_weight_down", "input_mix_weight_up", "block_inject_weight"):
+            linear = getattr(self, name, None)
+            if linear is None:
+                continue
+            linear.weight.data = torch.ops.sgl_kernel.hc_pack_weight(
+                linear.weight.data.contiguous()
+            )
+        self._cpu_packed = True
 
     def _flydsl_mix_ok(self) -> bool:
         if self._mix_flydsl_ok is None:
@@ -345,6 +402,7 @@ class GatedResidual(nn.Module):
                 self.input_mix_weight_up.weight,
                 self.hc_count,
                 self.hidden_size,
+                self._cpu_packed,
             ).to(self.params_dtype)
         partials = None
         stream = self._gate_stream
@@ -468,5 +526,6 @@ class GatedResidual(nn.Module):
             self.block_inject_weight.weight,
             self.hc_count,
             self.hidden_size,
+            self._cpu_packed,
         ).to(self.params_dtype)
         return updated_residuals

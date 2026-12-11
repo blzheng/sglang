@@ -1,0 +1,401 @@
+#include <ATen/ATen.h>
+#include <ATen/Parallel.h>
+#include <ATen/native/CPUBlas.h>
+#include <immintrin.h>
+
+#include <algorithm>
+#include <cmath>
+
+#include "common.h"
+#include "gemm.h"
+#include "vec.h"
+
+namespace {
+
+// Packed weight layout: output columns are grouped in blocks of 32 (the last block may hold 16),
+// and each block is stored VNNI style as [K / 2][width][2], so one 512-bit load holds
+// 16 columns x 2 consecutive k values, which is what vdpbf16ps consumes.
+constexpr int64_t kBlockN = 32;
+constexpr int64_t kPackAlign = 16;
+constexpr int64_t kMaxGemvM = 8;
+constexpr int64_t kBlockM = 32;
+constexpr int64_t kBlockMMax = 128;
+
+enum HcAct : int { kActNone = 0, kActSilu = 1, kActSigmoid = 2, kActTwoSigmoid = 3 };
+
+inline int64_t block_width(int64_t npad, int64_t nb) {
+  return std::min(kBlockN, npad - nb * kBlockN);
+}
+
+// fp32 -> scale -> activation -> single bf16 rounding for n columns of one row.
+inline void
+epilogue_store(const float* __restrict__ src, at::BFloat16* __restrict__ dst, int64_t n, int act, float scale) {
+  using fVec = at::vec::Vectorized<float>;
+  const fVec vscale(scale), one(1.f), zero(0.f), two(2.f);
+  int64_t i = 0;
+  for (; i + fVec::size() <= n; i += fVec::size()) {
+    fVec v = fVec::loadu(src + i) * vscale;
+    if (act == kActSilu) {
+      v = v / (one + (zero - v).exp());
+    } else if (act == kActSigmoid) {
+      v = one / (one + (zero - v).exp());
+    } else if (act == kActTwoSigmoid) {
+      v = two / (one + (zero - v).exp());
+    }
+    store_from_float_ext<at::BFloat16>(dst + i, v);
+  }
+  for (; i < n; ++i) {
+    float v = src[i] * scale;
+    if (act == kActSilu) {
+      v = v / (1.f + std::exp(-v));
+    } else if (act == kActSigmoid) {
+      v = 1.f / (1.f + std::exp(-v));
+    } else if (act == kActTwoSigmoid) {
+      v = 2.f / (1.f + std::exp(-v));
+    }
+    dst[i] = at::BFloat16(v);
+  }
+}
+
+// Accumulates M rows of x against k pairs [kp_begin, kp_end) of one packed block into acc[M][32].
+template <int M, int NV>
+inline void gemv_block(
+    const at::BFloat16* __restrict__ x,
+    const at::BFloat16* __restrict__ wb,
+    int64_t K,
+    int64_t kp_begin,
+    int64_t kp_end,
+    float* __restrict__ acc) {
+  constexpr int64_t kStride = NV * 32;  // bf16 elements per k pair in the block
+  __m512 vc[M][NV];
+  for (int m = 0; m < M; ++m) {
+    for (int v = 0; v < NV; ++v) {
+      vc[m][v] = _mm512_setzero_ps();
+    }
+  }
+  const int32_t* x32 = reinterpret_cast<const int32_t*>(x);
+  const int64_t ldx32 = K / 2;
+  for (int64_t kp = kp_begin; kp < kp_end; ++kp) {
+    __m512bh vb[NV];
+    for (int v = 0; v < NV; ++v) {
+      vb[v] = (__m512bh)_mm512_loadu_si512(wb + kp * kStride + v * 32);
+    }
+    _mm_prefetch(reinterpret_cast<const char*>(wb + (kp + 16) * kStride), _MM_HINT_T0);
+    for (int m = 0; m < M; ++m) {
+      __m512bh va = (__m512bh)_mm512_set1_epi32(x32[m * ldx32 + kp]);
+      for (int v = 0; v < NV; ++v) {
+        vc[m][v] = _mm512_dpbf16_ps(vc[m][v], va, vb[v]);
+      }
+    }
+  }
+  for (int m = 0; m < M; ++m) {
+    for (int v = 0; v < NV; ++v) {
+      _mm512_storeu_ps(acc + m * kBlockN + v * 16, vc[m][v]);
+    }
+  }
+}
+
+// Small-M path: split-K GEMV, every thread streams a slice of the packed weight.
+template <int M>
+void hc_gemv_impl(
+    at::BFloat16* out,
+    const at::BFloat16* x,
+    const at::BFloat16* wp,
+    float* part,
+    int64_t N,
+    int64_t npad,
+    int64_t K,
+    int64_t KS,
+    int act,
+    float scale) {
+  const int64_t NB = div_up(npad, kBlockN);
+  const int64_t units = K / TILE_K;
+  const int64_t tasks = NB * KS;
+#pragma omp parallel
+  {
+    const int64_t nth = omp_get_num_threads();
+    const int64_t ith = omp_get_thread_num();
+    int64_t t0, t1;
+    balance211(tasks, nth, ith, t0, t1);
+    alignas(64) float acc[M * kBlockN];
+    for (int64_t t = t0; t < t1; ++t) {
+      const int64_t nb = t / KS;
+      const int64_t ks = t % KS;
+      const int64_t width = block_width(npad, nb);
+      const int64_t kp_begin = (units * ks / KS) * (TILE_K / 2);
+      const int64_t kp_end = (units * (ks + 1) / KS) * (TILE_K / 2);
+      const at::BFloat16* wb = wp + nb * kBlockN * K;
+      if (width == kBlockN) {
+        gemv_block<M, 2>(x, wb, K, kp_begin, kp_end, acc);
+      } else {
+        gemv_block<M, 1>(x, wb, K, kp_begin, kp_end, acc);
+      }
+      if (KS == 1) {
+        const int64_t ncols = std::min(width, N - nb * kBlockN);
+        for (int m = 0; m < M; ++m) {
+          epilogue_store(acc + m * kBlockN, out + m * N + nb * kBlockN, ncols, act, scale);
+        }
+      } else {
+        std::copy(acc, acc + M * kBlockN, part + t * M * kBlockN);
+      }
+    }
+    if (KS > 1) {
+#pragma omp barrier
+      int64_t b0, b1;
+      balance211(NB, nth, ith, b0, b1);
+      alignas(64) float sum[kBlockN];
+      for (int64_t nb = b0; nb < b1; ++nb) {
+        const int64_t ncols = std::min(block_width(npad, nb), N - nb * kBlockN);
+        for (int m = 0; m < M; ++m) {
+          std::fill(sum, sum + kBlockN, 0.f);
+          for (int64_t ks = 0; ks < KS; ++ks) {
+            const float* p = part + ((nb * KS + ks) * M + m) * kBlockN;
+            for (int c = 0; c < kBlockN; ++c) {
+              sum[c] += p[c];
+            }
+          }
+          epilogue_store(sum, out + m * N + nb * kBlockN, ncols, act, scale);
+        }
+      }
+    }
+  }
+}
+
+// Large-M path: AMX brgemm over [M blocks, N blocks] with the epilogue fused on the fp32 tile.
+void hc_brgemm_impl(
+    at::BFloat16* out,
+    const at::BFloat16* x,
+    const at::BFloat16* wp,
+    int64_t M,
+    int64_t N,
+    int64_t npad,
+    int64_t K,
+    int act,
+    float scale) {
+  // A larger row block re-reads the packed weight fewer times, which matters once K is large.
+  const int64_t BM = K >= 4096 ? kBlockMMax : kBlockM;
+  const int64_t MB = div_up(M, BM);
+  const int64_t NB = div_up(npad, kBlockN);
+  parallel_2d(static_cast<int>(MB), static_cast<int>(NB), [&](int64_t mb0, int64_t mb1, int64_t nb0, int64_t nb1) {
+    alignas(64) float Ctmp[kBlockMMax * kBlockN];
+    loop_2d<at::BFloat16>(mb0, mb1, nb0, nb1, kBlockN * K, [&](int64_t mb, int64_t nb, int64_t) {
+      const int64_t m0 = mb * BM;
+      const int64_t msize = std::min(M - m0, BM);
+      const int64_t width = block_width(npad, nb);
+      at::native::cpublas::brgemm(
+          msize, width, K, K, width, kBlockN, /* add_C */ false, x + m0 * K, wp + nb * kBlockN * K, Ctmp);
+      const int64_t ncols = std::min(width, N - nb * kBlockN);
+      for (int64_t m = 0; m < msize; ++m) {
+        epilogue_store(Ctmp + m * kBlockN, out + (m0 + m) * N + nb * kBlockN, ncols, act, scale);
+      }
+    });
+    at::native::cpublas::brgemm_release();
+  });
+}
+
+}  // namespace
+
+/**
+ * Packs a bf16 [N, K] linear weight for hc_linear_cpu.
+ *
+ * Output columns are zero padded to a multiple of 16. The result is a [N_pad, K] bf16 tensor whose memory holds
+ * the VNNI blocks described at the top of this file.
+ */
+at::Tensor hc_pack_weight(const at::Tensor& w) {
+  CHECK_DIM(2, w);
+  CHECK_INPUT(w);
+  TORCH_CHECK(w.scalar_type() == at::kBFloat16, "hc_pack_weight expects bf16");
+  const int64_t N = w.size(0);
+  const int64_t K = w.size(1);
+  TORCH_CHECK(K % TILE_K == 0, "hc_pack_weight requires K % 32 == 0");
+  const int64_t npad = div_up(N, kPackAlign) * kPackAlign;
+  auto packed = at::zeros({npad, K}, w.options());
+  const auto* src = w.data_ptr<at::BFloat16>();
+  auto* dst = packed.data_ptr<at::BFloat16>();
+  const int64_t NB = div_up(npad, kBlockN);
+  at::parallel_for(0, NB, 1, [&](int64_t b0, int64_t b1) {
+    for (int64_t nb = b0; nb < b1; ++nb) {
+      const int64_t width = block_width(npad, nb);
+      at::BFloat16* blk = dst + nb * kBlockN * K;
+      for (int64_t c = 0; c < width; ++c) {
+        const int64_t n = nb * kBlockN + c;
+        if (n >= N) {
+          continue;
+        }
+        for (int64_t k = 0; k < K; ++k) {
+          blk[(k / 2) * width * 2 + c * 2 + (k % 2)] = src[n * K + k];
+        }
+      }
+    }
+  });
+  return packed;
+}
+
+/**
+ * y = act(scale * (x @ w^T)) for any number of rows.
+ *
+ * x   : [M, K] bf16, contiguous
+ * wp  : packed weight from hc_pack_weight, [N_pad, K]
+ * n   : true number of output columns (n <= N_pad)
+ * act : 0 none, 1 silu, 2 sigmoid, 3 2 * sigmoid
+ *
+ * Accumulation and the epilogue are fp32 and the result is rounded to bf16 once. M <= 8 uses a split-K GEMV that
+ * occupies all threads even when N is tiny; larger M uses AMX brgemm.
+ */
+at::Tensor hc_linear_cpu(const at::Tensor& x, const at::Tensor& wp, int64_t n, int64_t act, double scale) {
+  CHECK_DIM(2, x);
+  CHECK_DIM(2, wp);
+  CHECK_INPUT(x);
+  CHECK_INPUT(wp);
+  TORCH_CHECK(x.scalar_type() == at::kBFloat16 && wp.scalar_type() == at::kBFloat16, "hc_linear_cpu expects bf16");
+  const int64_t M = x.size(0);
+  const int64_t K = x.size(1);
+  const int64_t npad = wp.size(0);
+  TORCH_CHECK(wp.size(1) == K, "hc_linear_cpu: K mismatch");
+  TORCH_CHECK(n >= 1 && n <= npad, "hc_linear_cpu: invalid n");
+  TORCH_CHECK(K % TILE_K == 0, "hc_linear_cpu requires K % 32 == 0");
+
+  auto out = at::empty({M, n}, x.options());
+  if (M == 0) {
+    return out;
+  }
+  auto* o = out.data_ptr<at::BFloat16>();
+  const auto* xp = x.data_ptr<at::BFloat16>();
+  const auto* w = wp.data_ptr<at::BFloat16>();
+  const float sc = static_cast<float>(scale);
+  const int a = static_cast<int>(act);
+
+  if (M > kMaxGemvM) {
+    hc_brgemm_impl(o, xp, w, M, n, npad, K, a, sc);
+    return out;
+  }
+
+  const int64_t nth = at::get_num_threads();
+  const int64_t NB = div_up(npad, kBlockN);
+  const int64_t units = K / TILE_K;
+  const int64_t KS = NB >= nth ? 1 : std::min<int64_t>(units, div_up(nth, NB));
+  auto part = at::empty({KS > 1 ? NB * KS * M * kBlockN : 0}, x.options().dtype(at::kFloat));
+  float* pp = part.data_ptr<float>();
+  switch (M) {
+    case 1:
+      hc_gemv_impl<1>(o, xp, w, pp, n, npad, K, KS, a, sc);
+      break;
+    case 2:
+      hc_gemv_impl<2>(o, xp, w, pp, n, npad, K, KS, a, sc);
+      break;
+    case 3:
+      hc_gemv_impl<3>(o, xp, w, pp, n, npad, K, KS, a, sc);
+      break;
+    case 4:
+      hc_gemv_impl<4>(o, xp, w, pp, n, npad, K, KS, a, sc);
+      break;
+    case 5:
+      hc_gemv_impl<5>(o, xp, w, pp, n, npad, K, KS, a, sc);
+      break;
+    case 6:
+      hc_gemv_impl<6>(o, xp, w, pp, n, npad, K, KS, a, sc);
+      break;
+    case 7:
+      hc_gemv_impl<7>(o, xp, w, pp, n, npad, K, KS, a, sc);
+      break;
+    default:
+      hc_gemv_impl<8>(o, xp, w, pp, n, npad, K, KS, a, sc);
+      break;
+  }
+  return out;
+}
+
+namespace {
+
+inline __m512 bf16_to_f32(const at::BFloat16* p) {
+  return _mm512_castsi512_ps(
+      _mm512_slli_epi32(_mm512_cvtepu16_epi32(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(p))), 16));
+}
+
+inline __m256i f32_to_bf16(__m512 v) {
+  return reinterpret_cast<__m256i>(_mm512_cvtneps_pbh(v));
+}
+
+// Round to bf16 and back, so fused math matches the unfused bf16 torch ops.
+inline __m512 round_bf16(__m512 v) {
+  return _mm512_castsi512_ps(_mm512_slli_epi32(_mm512_cvtepu16_epi32(f32_to_bf16(v)), 16));
+}
+
+}  // namespace
+
+/**
+ * \brief Fused `(w * x).unflatten(-1, (hc, hs)).mean(-2)` in bf16 semantics.
+ * \param w [M, hc * hs] bf16 mixing weights.
+ * \param x [M, hc * hs] bf16 normalized HC input.
+ * \param hc number of HC branches.
+ * \return [M, hs] bf16.
+ */
+at::Tensor hc_mix_apply_cpu(const at::Tensor& w, const at::Tensor& x, int64_t hc) {
+  CHECK_INPUT(w);
+  CHECK_INPUT(x);
+  TORCH_CHECK(w.scalar_type() == at::kBFloat16 && x.scalar_type() == at::kBFloat16, "hc_mix_apply_cpu: bf16 only");
+  TORCH_CHECK(w.sizes() == x.sizes() && x.dim() == 2, "hc_mix_apply_cpu: shape mismatch");
+  const int64_t M = x.size(0);
+  const int64_t hs = x.size(1) / hc;
+  TORCH_CHECK(hs * hc == x.size(1) && hs % 16 == 0, "hc_mix_apply_cpu: hs must be a multiple of 16");
+  auto out = at::empty({M, hs}, x.options());
+  const auto* wp = w.data_ptr<at::BFloat16>();
+  const auto* xp = x.data_ptr<at::BFloat16>();
+  auto* op = out.data_ptr<at::BFloat16>();
+  const __m512 inv = _mm512_set1_ps(1.f / static_cast<float>(hc));
+  at::parallel_for(0, M, 1, [&](int64_t begin, int64_t end) {
+    for (int64_t r = begin; r < end; ++r) {
+      const at::BFloat16* wr = wp + r * hc * hs;
+      const at::BFloat16* xr = xp + r * hc * hs;
+      for (int64_t j = 0; j < hs; j += 16) {
+        __m512 acc = _mm512_setzero_ps();
+        for (int64_t c = 0; c < hc; ++c) {
+          acc =
+              _mm512_add_ps(acc, round_bf16(_mm512_mul_ps(bf16_to_f32(wr + c * hs + j), bf16_to_f32(xr + c * hs + j))));
+        }
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(op + r * hs + j), f32_to_bf16(_mm512_mul_ps(acc, inv)));
+      }
+    }
+  });
+  return out;
+}
+
+/**
+ * \brief Fused `(R.unflatten(-1, (hc, hs)) + block.unsqueeze(-2) * inj.unsqueeze(-1)).flatten(-2)` in bf16 semantics.
+ * \param block [M, hs] bf16 block output.
+ * \param res [M, hc * hs] bf16 residual.
+ * \param inj [M, hc] bf16 injection weights.
+ * \return [M, hc * hs] bf16.
+ */
+at::Tensor hc_combine_apply_cpu(const at::Tensor& block, const at::Tensor& res, const at::Tensor& inj) {
+  CHECK_INPUT(block);
+  CHECK_INPUT(res);
+  CHECK_INPUT(inj);
+  TORCH_CHECK(
+      block.scalar_type() == at::kBFloat16 && res.scalar_type() == at::kBFloat16 && inj.scalar_type() == at::kBFloat16,
+      "hc_combine_apply_cpu: bf16 only");
+  const int64_t M = res.size(0);
+  const int64_t hc = inj.size(1);
+  const int64_t hs = block.size(1);
+  TORCH_CHECK(
+      block.size(0) == M && inj.size(0) == M && res.size(1) == hc * hs && hs % 16 == 0,
+      "hc_combine_apply_cpu: shape mismatch");
+  auto out = at::empty_like(res);
+  const auto* bp = block.data_ptr<at::BFloat16>();
+  const auto* rp = res.data_ptr<at::BFloat16>();
+  const auto* ip = inj.data_ptr<at::BFloat16>();
+  auto* op = out.data_ptr<at::BFloat16>();
+  at::parallel_for(0, M, 1, [&](int64_t begin, int64_t end) {
+    for (int64_t r = begin; r < end; ++r) {
+      for (int64_t c = 0; c < hc; ++c) {
+        const __m512 g = _mm512_set1_ps(static_cast<float>(ip[r * hc + c]));
+        for (int64_t j = 0; j < hs; j += 16) {
+          const __m512 t = round_bf16(_mm512_mul_ps(bf16_to_f32(bp + r * hs + j), g));
+          const __m512 v = _mm512_add_ps(bf16_to_f32(rp + (r * hc + c) * hs + j), t);
+          _mm256_storeu_si256(reinterpret_cast<__m256i*>(op + (r * hc + c) * hs + j), f32_to_bf16(v));
+        }
+      }
+    }
+  });
+  return out;
+}

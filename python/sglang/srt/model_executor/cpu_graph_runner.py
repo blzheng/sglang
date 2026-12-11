@@ -783,6 +783,18 @@ def register_fake_ops(tp_size: int):
         output_shape[-1] = N
         return mat1.new_empty(output_shape)
 
+    @register_cpu_compile_fake("hc_linear_cpu")
+    def _(x, w, n, act, scale):
+        return x.new_empty(x.shape[0], n)
+
+    @register_cpu_compile_fake("hc_mix_apply_cpu")
+    def _(w, x, hc):
+        return x.new_empty(x.shape[0], x.shape[1] // hc)
+
+    @register_cpu_compile_fake("hc_combine_apply_cpu")
+    def _(block, res, inj):
+        return torch.empty_like(res)
+
     @register_cpu_compile_fake("per_token_quant_int8_cpu")
     def _(input):
         M = input.shape[0]
