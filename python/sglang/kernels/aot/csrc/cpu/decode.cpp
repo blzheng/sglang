@@ -2418,6 +2418,71 @@ at::Tensor qsa_sparse_attention_cpu(
   at::Tensor kbuf = k_buffer;
   at::Tensor vbuf = v_buffer;
   bool packed = mxfp4;
+
+  // With many query rows, dequantize every referenced KV row once into compact bf16/fp16 buffers and remap the
+  // slots, instead of dequantizing topk rows per (query row, kv head) inside the attention kernel.
+  constexpr int64_t kDedupMinRows = 64;
+  if (mxfp4 && rows >= kDedupMinRows && !std::getenv("QSA_NODEDUP")) {
+    AT_DISPATCH_INDEX_TYPES(index_dtype, "qsa_dedup_slots", [&] {
+      index_t* sl = slots.data_ptr<index_t>();
+      const int64_t* lens = valid_lens.data_ptr<int64_t>();
+      const int nth = at::get_num_threads();
+      std::vector<int64_t> tmin(nth, std::numeric_limits<int64_t>::max()), tmax(nth, -1);
+      at::parallel_for(0, rows, 0, [&](int64_t begin, int64_t end) {
+        int64_t local_min = std::numeric_limits<int64_t>::max(), local_max = -1;
+        for (int64_t r = begin; r < end; ++r) {
+          for (int64_t j = 0; j < lens[r]; ++j) {
+            const int64_t s = sl[r * topk + j];
+            local_min = std::min(local_min, s);
+            local_max = std::max(local_max, s);
+          }
+        }
+        const int tid = at::get_thread_num();
+        tmin[tid] = std::min(tmin[tid], local_min);
+        tmax[tid] = std::max(tmax[tid], local_max);
+      });
+      const int64_t lo = *std::min_element(tmin.begin(), tmin.end());
+      const int64_t hi = *std::max_element(tmax.begin(), tmax.end());
+      if (hi < lo) {
+        return;
+      }
+      const int64_t range = hi - lo + 1;
+      // Scattered slots (several requests in one batch) would make the dense range mostly wasted work.
+      if (range > rows * topk / 8) {
+        return;
+      }
+      const int64_t U = range;
+      at::Tensor kc = at::empty({U, num_heads_kv, kMxfp4HeadDim}, query.options());
+      at::Tensor vc = at::empty({U, num_heads_kv, kMxfp4HeadDim}, query.options());
+      const uint8_t* kb = k_buffer.data_ptr<uint8_t>();
+      const uint8_t* vb = v_buffer.data_ptr<uint8_t>();
+      const int64_t k_sn = k_buffer.stride(0), k_sh = k_buffer.stride(1);
+      const int64_t v_sn = v_buffer.stride(0), v_sh = v_buffer.stride(1);
+      AT_DISPATCH_REDUCED_FLOATING_TYPES(query.scalar_type(), "qsa_dedup_dequant", [&] {
+        scalar_t* kd = kc.data_ptr<scalar_t>();
+        scalar_t* vd = vc.data_ptr<scalar_t>();
+        at::parallel_for(0, U, 0, [&](int64_t begin, int64_t end) {
+          for (int64_t u = begin; u < end; ++u) {
+            for (int64_t h = 0; h < num_heads_kv; ++h) {
+              qsa_dequant_mxfp4_row<scalar_t>(kb + (lo + u) * k_sn + h * k_sh, kd + (u * num_heads_kv + h) * kMxfp4HeadDim);
+              qsa_dequant_mxfp4_row<scalar_t>(vb + (lo + u) * v_sn + h * v_sh, vd + (u * num_heads_kv + h) * kMxfp4HeadDim);
+            }
+          }
+        });
+      });
+      at::parallel_for(0, rows, 0, [&](int64_t begin, int64_t end) {
+        for (int64_t r = begin; r < end; ++r) {
+          for (int64_t j = 0; j < lens[r]; ++j) {
+            sl[r * topk + j] -= static_cast<index_t>(lo);
+          }
+        }
+      });
+      kbuf = kc;
+      vbuf = vc;
+      packed = false;
+    });
+  }
+
   AT_DISPATCH_REDUCED_FLOATING_TYPES(query.scalar_type(), "qsa_sparse_attention_kernel", [&] {
     AT_DISPATCH_INDEX_TYPES(index_dtype, "qsa_sparse_attention_indices", [&] {
       auto run = [&](auto kv_tag) {

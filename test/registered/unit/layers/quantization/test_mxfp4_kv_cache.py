@@ -130,6 +130,28 @@ class TestMXFP4SparseAttentionFallback(CustomTestCase):
         torch.testing.assert_close(out.float(), ref.float(), atol=3e-3, rtol=0)
         self.assertEqual(out[2].abs().max().item(), 0.0)
 
+    def test_cpu_kernel_many_rows_dedup_matches_row_chunks(self):
+        # rows >= 64 take the dequantize-once path; row chunks below 64 take the per-row path.
+        torch.manual_seed(2)
+        rows, kv_heads, slots, topk = 130, 2, 900, 300
+        q = torch.randn(rows, 16, 256, dtype=torch.bfloat16)
+        k_rows = quantize_kv_mxfp4_reference(torch.randn(slots, kv_heads, 256))
+        v_rows = quantize_kv_mxfp4_reference(torch.randn(slots, kv_heads, 256))
+        token_slots = torch.randint(100, slots, (rows, topk), dtype=torch.int32)
+        token_slots[::2, ::3] = -1
+        token_slots[5] = -1
+        out = qsa_sparse_attention(q, k_rows, v_rows, token_slots, 0.0625)
+        ref = torch.cat(
+            [
+                qsa_sparse_attention(
+                    q[i : i + 32], k_rows, v_rows, token_slots[i : i + 32], 0.0625
+                )
+                for i in range(0, rows, 32)
+            ]
+        )
+        torch.testing.assert_close(out.float(), ref.float(), atol=3e-3, rtol=0)
+        self.assertEqual(out[5].abs().max().item(), 0.0)
+
     def test_rejects_non_mxfp4_uint8_cache(self):
         q = torch.randn(1, 8, 256, dtype=torch.bfloat16)
         cache = torch.zeros(4, 1, 128, dtype=torch.uint8)
