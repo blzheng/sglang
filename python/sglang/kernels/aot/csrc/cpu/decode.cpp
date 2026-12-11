@@ -1813,6 +1813,34 @@ constexpr int64_t kMxfp4RowBytes = 144;
 
 template <typename scalar_t>
 inline void qsa_dequant_mxfp4_row(const uint8_t* __restrict__ row, scalar_t* __restrict__ out) {
+#if defined(CPU_CAPABILITY_AVX512)
+  // E2M1 magnitudes as fp32 for a 16-entry in-register lookup.
+  const __m512 lut =
+      _mm512_setr_ps(0.f, 0.5f, 1.f, 1.5f, 2.f, 3.f, 4.f, 6.f, -0.f, -0.5f, -1.f, -1.5f, -2.f, -3.f, -4.f, -6.f);
+  const __m512i low_mask = _mm512_set1_epi32(0xF);
+  for (int64_t g = 0; g < kMxfp4HeadDim / 32; ++g) {
+    const uint32_t code = row[128 + g];
+    const __m512 vscale = _mm512_castsi512_ps(_mm512_set1_epi32(static_cast<int>(code << 23)));
+    // 16 bytes -> 32 nibbles; the even element is the low nibble.
+    const __m512i bytes = _mm512_cvtepu8_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(row + g * 16)));
+    const __m512 lo = _mm512_mul_ps(_mm512_permutexvar_ps(_mm512_and_si512(bytes, low_mask), lut), vscale);
+    const __m512 hi = _mm512_mul_ps(_mm512_permutexvar_ps(_mm512_srli_epi32(bytes, 4), lut), vscale);
+    // interleave lo/hi so that out[2i] = lo[i], out[2i + 1] = hi[i]
+    const __m512 first =
+        _mm512_permutex2var_ps(lo, _mm512_setr_epi32(0, 16, 1, 17, 2, 18, 3, 19, 4, 20, 5, 21, 6, 22, 7, 23), hi);
+    const __m512 second =
+        _mm512_permutex2var_ps(lo, _mm512_setr_epi32(8, 24, 9, 25, 10, 26, 11, 27, 12, 28, 13, 29, 14, 30, 15, 31), hi);
+    scalar_t* __restrict__ dst = out + g * 32;
+    if constexpr (std::is_same_v<scalar_t, at::BFloat16>) {
+      _mm512_storeu_si512(dst, (__m512i)_mm512_cvtne2ps_pbh(second, first));
+    } else {
+      _mm256_storeu_si256(
+          reinterpret_cast<__m256i*>(dst), _mm512_cvtps_ph(first, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
+      _mm256_storeu_si256(
+          reinterpret_cast<__m256i*>(dst + 16), _mm512_cvtps_ph(second, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
+    }
+  }
+#else
   static constexpr float kLut[16] = {
       0.f, 0.5f, 1.f, 1.5f, 2.f, 3.f, 4.f, 6.f, -0.f, -0.5f, -1.f, -1.5f, -2.f, -3.f, -4.f, -6.f};
   for (int64_t g = 0; g < kMxfp4HeadDim / 32; ++g) {
@@ -1827,6 +1855,7 @@ inline void qsa_dequant_mxfp4_row(const uint8_t* __restrict__ row, scalar_t* __r
       dst[2 * i + 1] = static_cast<scalar_t>(kLut[src[i] >> 4] * scale);
     }
   }
+#endif
 }
 
 // QSA sparse attention: every query row attends to its own list of physical KV slots
@@ -2349,17 +2378,36 @@ at::Tensor qsa_sparse_attention_cpu(
   const auto index_dtype = slots_in.scalar_type();
   TORCH_CHECK(index_dtype == at::kInt || index_dtype == at::kLong, "qsa: expect slots to be int32 or int64");
 
-  auto output = at::zeros({rows, num_heads, head_size_v}, query.options());
+  auto output = at::empty({rows, num_heads, head_size_v}, query.options());
   if (rows == 0 || topk == 0) {
-    return output;
+    return output.zero_();
   }
 
   constexpr int BLOCK_N = 256;
-  // move valid entries to the front of each row
-  at::Tensor invalid = (slots_in < 0);
-  at::Tensor valid_lens = (~invalid).sum(1, /*keepdim=*/false, at::kLong).contiguous();
-  at::Tensor slots =
-      slots_in.gather(1, invalid.to(at::kChar).argsort(/*stable=*/true, 1, /*descending=*/false)).contiguous();
+  // move valid entries to the front of each row (stable)
+  at::Tensor valid_lens = at::empty({rows}, slots_in.options().dtype(at::kLong));
+  at::Tensor slots = at::empty_like(slots_in);
+  AT_DISPATCH_INDEX_TYPES(index_dtype, "qsa_compact_slots", [&] {
+    const index_t* src = slots_in.data_ptr<index_t>();
+    index_t* dst = slots.data_ptr<index_t>();
+    int64_t* lens = valid_lens.data_ptr<int64_t>();
+    at::parallel_for(0, rows, 0, [&](int64_t begin, int64_t end) {
+      for (int64_t r = begin; r < end; ++r) {
+        const index_t* in = src + r * topk;
+        index_t* out = dst + r * topk;
+        int64_t n = 0;
+        for (int64_t j = 0; j < topk; ++j) {
+          if (in[j] >= 0) {
+            out[n++] = in[j];
+          }
+        }
+        lens[r] = n;
+        for (int64_t j = n; j < topk; ++j) {
+          out[j] = -1;
+        }
+      }
+    });
+  });
 
   // use kv splits to occupy all threads when there are few rows
   const int64_t max_splits = std::max<int64_t>(1, div_up<int64_t>(topk, BLOCK_N));
@@ -2367,6 +2415,9 @@ at::Tensor qsa_sparse_attention_cpu(
       std::min<int64_t>(max_splits, std::max<int64_t>(1, div_up<int64_t>(at::get_num_threads(), rows * num_heads_kv)));
   auto attn_logits = at::empty({rows, num_heads, num_kv_splits, head_size_v + 1}, query.options().dtype(at::kFloat));
 
+  at::Tensor kbuf = k_buffer;
+  at::Tensor vbuf = v_buffer;
+  bool packed = mxfp4;
   AT_DISPATCH_REDUCED_FLOATING_TYPES(query.scalar_type(), "qsa_sparse_attention_kernel", [&] {
     AT_DISPATCH_INDEX_TYPES(index_dtype, "qsa_sparse_attention_indices", [&] {
       auto run = [&](auto kv_tag) {
@@ -2375,8 +2426,8 @@ at::Tensor qsa_sparse_attention_cpu(
             output.data_ptr<scalar_t>(),
             attn_logits.data_ptr<float>(),
             query.data_ptr<scalar_t>(),
-            k_buffer.data_ptr<kv_t>(),
-            v_buffer.data_ptr<kv_t>(),
+            kbuf.data_ptr<kv_t>(),
+            vbuf.data_ptr<kv_t>(),
             slots.data_ptr<index_t>(),
             valid_lens.data_ptr<int64_t>(),
             rows,
@@ -2388,14 +2439,14 @@ at::Tensor qsa_sparse_attention_cpu(
             topk,
             query.stride(0),
             query.stride(1),
-            k_buffer.stride(0),
-            k_buffer.stride(1),
-            v_buffer.stride(0),
-            v_buffer.stride(1),
+            kbuf.stride(0),
+            kbuf.stride(1),
+            vbuf.stride(0),
+            vbuf.stride(1),
             static_cast<float>(sm_scale),
-            k_buffer.size(0));
+            kbuf.size(0));
       };
-      if (mxfp4) {
+      if (packed) {
         run(uint8_t{});
       } else {
         run(scalar_t{});
