@@ -1103,6 +1103,10 @@ def register_fake_ops(tp_size: int):
     def _(logits, starts, lengths, topk):
         return logits.new_empty((logits.shape[0], topk), dtype=torch.int32)
 
+    @register_cpu_compile_fake("qsa_logical_to_physical_cpu")
+    def _(logical, seq_ids, seq_lens, table):
+        return logical.new_empty(logical.shape, dtype=torch.int32)
+
     @register_cpu_compile_fake("qsa_mqa_prefill_cpu")
     def _(q, k, row_starts, row_ends, divisor):
         return q.new_empty((q.shape[0], k.shape[0]), dtype=torch.float32)

@@ -264,6 +264,8 @@ at::Tensor qsa_sparse_attention_cpu(
 
 void store_kv_mxfp4_cpu(at::Tensor& src, at::Tensor& loc, at::Tensor& cache);
 at::Tensor qsa_topk_cpu(at::Tensor& logits, at::Tensor& starts, at::Tensor& lengths, int64_t topk);
+at::Tensor qsa_logical_to_physical_cpu(
+    at::Tensor& logical, at::Tensor& seq_ids, at::Tensor& seq_lens, at::Tensor& table);
 at::Tensor qsa_mqa_prefill_cpu(
     at::Tensor& q, at::Tensor& k, at::Tensor& row_starts, at::Tensor& row_ends, double divisor);
 
@@ -920,6 +922,8 @@ TORCH_LIBRARY_FRAGMENT(sgl_kernel, m) {
   m.impl("qsa_topk_cpu", torch::kCPU, &qsa_topk_cpu);
   m.def("qsa_mqa_prefill_cpu(Tensor q, Tensor k, Tensor row_starts, Tensor row_ends, float divisor) -> Tensor");
   m.impl("qsa_mqa_prefill_cpu", torch::kCPU, &qsa_mqa_prefill_cpu);
+  m.def("qsa_logical_to_physical_cpu(Tensor logical, Tensor seq_ids, Tensor seq_lens, Tensor table) -> Tensor");
+  m.impl("qsa_logical_to_physical_cpu", torch::kCPU, &qsa_logical_to_physical_cpu);
   m.def(
       "qsa_expand_block_indices_cpu(Tensor block_indices, Tensor query_positions, Tensor seq_lens, int "
       "compress_ratio, int token_topk) -> Tensor");

@@ -239,3 +239,46 @@ at::Tensor qsa_mqa_prefill_cpu(
   }
   return logits;
 }
+
+/**
+ * \brief Map logical top-k token positions to physical KV slots:
+ *        out[r, j] = table[seq_ids[r], logical[r, j]] if 0 <= logical < seq_lens[seq_ids[r]], else -1.
+ * \param logical [rows, topk] int32/int64.  \param seq_ids [rows] int64.  \param seq_lens [batch] int32/int64.
+ * \param table [batch, width] int32/int64 (last dim contiguous).
+ * \return [rows, topk] int32.
+ */
+at::Tensor qsa_logical_to_physical_cpu(
+    at::Tensor& logical, at::Tensor& seq_ids, at::Tensor& seq_lens, at::Tensor& table) {
+  CHECK_INPUT(logical);
+  CHECK_DIM(2, logical);
+  CHECK_DIM(2, table);
+  CHECK_LAST_DIM_CONTIGUOUS_INPUT(table);
+  const int64_t rows = logical.size(0), topk = logical.size(1), width = table.size(1);
+  TORCH_CHECK(seq_ids.numel() == rows, "qsa_logical_to_physical_cpu: seq_ids must have one entry per row");
+  at::Tensor ids = seq_ids.to(at::kLong).contiguous();
+  at::Tensor lens = seq_lens.to(at::kLong).contiguous();
+  auto out = at::empty({rows, topk}, logical.options().dtype(at::kInt));
+  const int64_t* idp = ids.data_ptr<int64_t>();
+  const int64_t* lp = lens.data_ptr<int64_t>();
+  const int64_t table_stride = table.stride(0);
+  AT_DISPATCH_INDEX_TYPES(logical.scalar_type(), "qsa_l2p_logical", [&] {
+    using logical_t = index_t;
+    AT_DISPATCH_INDEX_TYPES(table.scalar_type(), "qsa_l2p_table", [&] {
+      using table_t = index_t;
+      const logical_t* src = logical.data_ptr<logical_t>();
+      const table_t* tp = table.data_ptr<table_t>();
+      int32_t* dst = out.data_ptr<int32_t>();
+      at::parallel_for(0, rows, 0, [&](int64_t begin, int64_t end) {
+        for (int64_t r = begin; r < end; ++r) {
+          const table_t* trow = tp + idp[r] * table_stride;
+          const int64_t len = lp[idp[r]];
+          for (int64_t j = 0; j < topk; ++j) {
+            const int64_t l = src[r * topk + j];
+            dst[r * topk + j] = (l >= 0 && l < len && l < width) ? static_cast<int32_t>(trow[l]) : -1;
+          }
+        }
+      });
+    });
+  });
+  return out;
+}

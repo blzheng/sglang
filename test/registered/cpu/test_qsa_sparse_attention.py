@@ -141,6 +141,22 @@ class TestQSAIndexerSelection(CustomTestCase):
                     out[finite], ref[finite], atol=1e-4, rtol=1e-5
                 )
 
+    def test_logical_to_physical_matches_torch_reference(self):
+        batch, width, rows, topk = 3, 200, 40, 64
+        for table_dtype in (torch.int32, torch.int64):
+            table = torch.randint(0, 10000, (batch, width), dtype=table_dtype)
+            lens = torch.tensor([200, 50, 120], dtype=torch.int32)
+            seq_ids = torch.randint(0, batch, (rows,))
+            logical = torch.randint(-3, 210, (rows, topk), dtype=torch.int32)
+            out = torch.ops.sgl_kernel.qsa_logical_to_physical_cpu(
+                logical, seq_ids, lens, table
+            )
+            row_lens = lens.index_select(0, seq_ids)
+            valid = (logical >= 0) & (logical < row_lens.unsqueeze(1))
+            slots = table[seq_ids[:, None], logical.clamp(0, width - 1).long()]
+            ref = torch.where(valid, slots, torch.full_like(slots, -1)).to(torch.int32)
+            self.assertTrue(torch.equal(out, ref))
+
     def test_topk_ignores_neg_inf_outside_window(self):
         logits = torch.full((1, 40), float("-inf"))
         logits[0, 10:30] = torch.arange(20, dtype=torch.float32)

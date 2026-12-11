@@ -1579,6 +1579,19 @@ class QwenSparseAttnBackend(AttentionBackend):
         sequence_ids = metadata.token_to_batch_idx.long()
         if sequence_ids.numel() != logical_indices.shape[0]:
             raise ValueError("QSA top-k rows do not match query rows")
+        if (
+            logical_indices.device.type == "cpu"
+            and not metadata.is_cuda_graph
+            and logical_indices.dtype in (torch.int32, torch.int64)
+            and metadata.token_slot_table.dtype in (torch.int32, torch.int64)
+            and hasattr(torch.ops.sgl_kernel, "qsa_logical_to_physical_cpu")
+        ):
+            return torch.ops.sgl_kernel.qsa_logical_to_physical_cpu(
+                logical_indices.contiguous(),
+                sequence_ids,
+                metadata.sequence_lengths,
+                metadata.token_slot_table,
+            )
         row_lengths = metadata.sequence_lengths.to(torch.int32).index_select(
             0, sequence_ids
         )
