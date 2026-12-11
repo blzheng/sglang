@@ -715,6 +715,18 @@ def qsa_mqa_prefill(
         return qsa_mqa_packed(q, k, row_starts, row_ends)
     if q.is_cuda and HAS_TILELANG:
         return tilelang_qsa_mqa_prefill(q, k, row_starts, row_ends, score_scale)
+    if (
+        q.device.type == "cpu"
+        and q.ndim == 3
+        and q.shape[1] in (1, 2, 4, 8)
+        and q.shape[2] % 16 == 0
+        and k.ndim == 3
+        and k.shape[1] == 1
+        and hasattr(torch.ops.sgl_kernel, "qsa_mqa_prefill_cpu")
+    ):
+        return torch.ops.sgl_kernel.qsa_mqa_prefill_cpu(
+            q, k, row_starts, row_ends, score_scale or math.sqrt(q.shape[-1])
+        )
     return torch_qsa_mqa_prefill(q, k, row_starts, row_ends, score_scale)
 
 

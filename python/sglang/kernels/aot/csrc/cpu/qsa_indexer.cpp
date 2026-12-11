@@ -5,6 +5,7 @@
 #include <vector>
 
 #include "common.h"
+#include "vec.h"
 
 namespace {
 
@@ -133,4 +134,108 @@ at::Tensor qsa_expand_block_indices_cpu(
     }
   });
   return output;
+}
+
+/**
+ * \brief Fused MQA prefill logits: logits[r, n] = sum_h relu(q[r, h] . k[n]) / divisor for n in
+ *        [row_starts[r], row_ends[r]), -inf elsewhere. Matches the torch reference (fp32 math) without
+ *        materializing the [rows, keys, heads] score tensor.
+ * \param q [rows, heads, dim] bf16/fp16/fp32.  \param k [keys, 1, dim], same dtype family.
+ * \return [rows, keys] fp32.
+ */
+at::Tensor qsa_mqa_prefill_cpu(
+    at::Tensor& q, at::Tensor& k, at::Tensor& row_starts, at::Tensor& row_ends, double divisor) {
+  CHECK_DIM(3, q);
+  CHECK_DIM(3, k);
+  TORCH_CHECK(k.size(1) == 1 && k.size(2) == q.size(2), "qsa_mqa_prefill_cpu: k must be [keys, 1, dim]");
+  const int64_t rows = q.size(0), heads = q.size(1), dim = q.size(2), keys = k.size(0);
+  at::Tensor qf = q.to(at::kFloat).contiguous();
+  at::Tensor kf = k.select(1, 0).to(at::kFloat).contiguous();
+  at::Tensor starts = row_starts.to(at::kInt).contiguous();
+  at::Tensor ends = row_ends.to(at::kInt).contiguous();
+  TORCH_CHECK(starts.numel() == rows && ends.numel() == rows, "qsa_mqa_prefill_cpu: bad row bounds");
+  auto logits = at::empty({rows, keys}, qf.options());
+  if (rows == 0 || keys == 0) {
+    return logits.fill_(-std::numeric_limits<float>::infinity());
+  }
+  const float* qp = qf.data_ptr<float>();
+  const float* kp = kf.data_ptr<float>();
+  const int* sp = starts.data_ptr<int>();
+  const int* ep = ends.data_ptr<int>();
+  float* out = logits.data_ptr<float>();
+  const float div = static_cast<float>(divisor);
+  const float neg_inf = -std::numeric_limits<float>::infinity();
+  using Vec = at::vec::Vectorized<float>;
+  TORCH_CHECK(dim % Vec::size() == 0, "qsa_mqa_prefill_cpu: dim must be a multiple of the vector width");
+  const int64_t nvec = dim / Vec::size();
+  auto run = [&](auto h_tag) {
+    constexpr int H = decltype(h_tag)::value;
+    at::parallel_for(0, rows, 0, [&](int64_t begin, int64_t end) {
+      for (int64_t r = begin; r < end; ++r) {
+        const int64_t s = std::max<int64_t>(0, sp[r]), e = std::min<int64_t>(keys, ep[r]);
+        float* o = out + r * keys;
+        const float* qr = qp + r * H * dim;
+        for (int64_t n = 0; n < std::min(s, keys); ++n) {
+          o[n] = neg_inf;
+        }
+        for (int64_t n = std::max<int64_t>(e, 0); n < keys; ++n) {
+          o[n] = neg_inf;
+        }
+        auto finish = [&](Vec (&acc)[H]) {
+          float sum = 0.f;
+          for (int h = 0; h < H; ++h) {
+            sum += std::max(at::vec::vec_reduce_all([](Vec a, Vec b) { return a + b; }, acc[h]), 0.f);
+          }
+          return sum / div;
+        };
+        int64_t n = s;
+        for (; n + 2 <= e; n += 2) {
+          const float* k0 = kp + n * dim;
+          const float* k1 = k0 + dim;
+          Vec a0[H], a1[H];
+          for (int h = 0; h < H; ++h) {
+            a0[h] = Vec(0.f);
+            a1[h] = Vec(0.f);
+          }
+          for (int64_t j = 0; j < nvec; ++j) {
+            const Vec kv0 = Vec::loadu(k0 + j * Vec::size());
+            const Vec kv1 = Vec::loadu(k1 + j * Vec::size());
+            for (int h = 0; h < H; ++h) {
+              const Vec qv = Vec::loadu(qr + h * dim + j * Vec::size());
+              a0[h] = at::vec::fmadd(qv, kv0, a0[h]);
+              a1[h] = at::vec::fmadd(qv, kv1, a1[h]);
+            }
+          }
+          o[n] = finish(a0);
+          o[n + 1] = finish(a1);
+        }
+        for (; n < e; ++n) {
+          const float* k0 = kp + n * dim;
+          Vec a0[H];
+          for (int h = 0; h < H; ++h) {
+            a0[h] = Vec(0.f);
+          }
+          for (int64_t j = 0; j < nvec; ++j) {
+            const Vec kv0 = Vec::loadu(k0 + j * Vec::size());
+            for (int h = 0; h < H; ++h) {
+              a0[h] = at::vec::fmadd(Vec::loadu(qr + h * dim + j * Vec::size()), kv0, a0[h]);
+            }
+          }
+          o[n] = finish(a0);
+        }
+      }
+    });
+  };
+  if (heads == 4) {
+    run(std::integral_constant<int, 4>{});
+  } else if (heads == 8) {
+    run(std::integral_constant<int, 8>{});
+  } else if (heads == 2) {
+    run(std::integral_constant<int, 2>{});
+  } else if (heads == 1) {
+    run(std::integral_constant<int, 1>{});
+  } else {
+    TORCH_CHECK(false, "qsa_mqa_prefill_cpu: unsupported head count ", heads);
+  }
+  return logits;
 }

@@ -119,6 +119,28 @@ class TestQSAIndexerSelection(CustomTestCase):
                 self.assertEqual(set(got.tolist()), set(expect.tolist()))
             self.assertTrue(torch.all(out[r, width_r:] == -1))
 
+    def test_mqa_prefill_matches_torch_reference(self):
+        from sglang.srt.layers.attention.qsa.mqa import torch_qsa_mqa_prefill
+
+        for dtype in (torch.bfloat16, torch.float32):
+            for heads in (1, 4):
+                rows, keys, dim = 70, 90, 128
+                q = torch.randn(rows, heads, dim, dtype=dtype)
+                k = torch.randn(keys, 1, dim, dtype=dtype)
+                starts = torch.randint(0, 20, (rows,), dtype=torch.int32)
+                ends = torch.randint(0, keys + 10, (rows,), dtype=torch.int32)
+                ref = torch_qsa_mqa_prefill(q, k, starts, ends)
+                out = torch.ops.sgl_kernel.qsa_mqa_prefill_cpu(
+                    q, k, starts, ends, dim**0.5
+                )
+                self.assertTrue(
+                    torch.equal(torch.isinf(ref), torch.isinf(out)), (dtype, heads)
+                )
+                finite = ~torch.isinf(ref)
+                torch.testing.assert_close(
+                    out[finite], ref[finite], atol=1e-4, rtol=1e-5
+                )
+
     def test_topk_ignores_neg_inf_outside_window(self):
         logits = torch.full((1, 40), float("-inf"))
         logits[0, 10:30] = torch.arange(20, dtype=torch.float32)
