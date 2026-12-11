@@ -461,6 +461,10 @@ at::Tensor hc_linear_cpu(const at::Tensor& x, const at::Tensor& wp, int64_t n, i
 at::Tensor hc_mix_apply_cpu(const at::Tensor& w, const at::Tensor& x, int64_t hc);
 at::Tensor hc_combine_apply_cpu(const at::Tensor& block, const at::Tensor& res, const at::Tensor& inj);
 
+// fused MXFP8 embedding lookup
+at::Tensor mxfp8_embedding_cpu(
+    const at::Tensor& ids, const at::Tensor& weight, const at::Tensor& scale, const at::Tensor& mask);
+
 // bmm
 void bmm_cpu(at::Tensor& out, at::Tensor& mat1, at::Tensor& mat2, bool is_vnni, const std::optional<at::Tensor>& scale);
 
@@ -1033,6 +1037,10 @@ TORCH_LIBRARY_FRAGMENT(sgl_kernel, m) {
   m.impl("hc_mix_apply_cpu", torch::kCPU, &hc_mix_apply_cpu);
   m.def("hc_combine_apply_cpu(Tensor block, Tensor res, Tensor inj) -> Tensor");
   m.impl("hc_combine_apply_cpu", torch::kCPU, &hc_combine_apply_cpu);
+
+  // fused MXFP8 embedding lookup
+  m.def("mxfp8_embedding_cpu(Tensor ids, Tensor weight, Tensor scale, Tensor mask) -> Tensor");
+  m.impl("mxfp8_embedding_cpu", torch::kCPU, &mxfp8_embedding_cpu);
 
   // bmm
   m.def("bmm_cpu(Tensor(a!) out, Tensor mat1, Tensor mat2, bool is_vnni, Tensor? scale) -> ()");

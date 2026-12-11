@@ -126,6 +126,7 @@ from sglang.srt.runtime_context import (
 )
 from sglang.srt.utils import (
     get_bool_env_var,
+    is_cpu,
     is_cuda,
     is_gfx95_supported,
     is_hip,
@@ -133,6 +134,7 @@ from sglang.srt.utils import (
     logger,
 )
 
+_is_cpu = is_cpu()
 _is_cuda = is_cuda()
 _is_npu = is_npu()
 _use_aiter = get_bool_env_var("SGLANG_USE_AITER") and is_hip()
@@ -258,6 +260,13 @@ class Qwen4ExpMxfp8Embedding(VocabParallelEmbedding):
             self.shard_indices.added_vocab_end_index,
         )
         ids = masked_input.long()
+        if _is_cpu and self.output_dtype == torch.bfloat16:
+            return torch.ops.sgl_kernel.mxfp8_embedding_cpu(
+                ids.contiguous(),
+                self.weight,
+                self.weight_scale,
+                input_mask.contiguous(),
+            )
         # uint8 views keep the gather independent of fp8 index_select support.
         values = F.embedding(ids, self.weight.view(torch.uint8)).view(
             torch.float8_e4m3fn
