@@ -1015,10 +1015,11 @@ def register_fake_ops(tp_size: int):
         softplus_beta=1.0,
         softplus_threshold=20.0,
         is_kda=False,
+        lower_bound=None,
         disable_state_update=False,
         intermediate_states_buffer=None,
         intermediate_state_indices=None,
-        cache_steps=0,
+        cache_steps=None,
         retrieve_parent_token=None,
     ):
         assert q.dim() == 4
@@ -1046,6 +1047,30 @@ def register_fake_ops(tp_size: int):
         head_first,
         use_qk_l2norm_in_kernel,
         initial_state_indices,
+        eps=1e-6,
+    ):
+        output = torch.empty_like(value)
+        assert initial_state is not None
+        return output
+
+    @register_cpu_compile_fake("chunk_kda_cpu")
+    def _(
+        query,
+        key,
+        value,
+        g,
+        beta,
+        scale,
+        initial_state,
+        initial_state_indices,
+        cu_seqlens,
+        use_qk_l2norm_in_kernel=False,
+        A_log=None,
+        dt_bias=None,
+        lower_bound=None,
+        beta_is_raw=False,
+        track_state=None,
+        track_chunk_idx=None,
         eps=1e-6,
     ):
         output = torch.empty_like(value)

@@ -344,6 +344,25 @@ at::Tensor chunk_gated_delta_rule_cpu(
     const at::Tensor& initial_state_indices,
     double eps = 1e-6);
 
+at::Tensor chunk_kda_cpu(
+    const at::Tensor& query,
+    const at::Tensor& key,
+    const at::Tensor& value,
+    const at::Tensor& g,
+    const at::Tensor& beta,
+    const std::optional<double>& scale,
+    at::Tensor& initial_state,
+    const at::Tensor& initial_state_indices,
+    const at::Tensor& cu_seqlens,
+    bool use_qk_l2norm_in_kernel,
+    const std::optional<at::Tensor>& A_log,
+    const std::optional<at::Tensor>& dt_bias,
+    const std::optional<double>& lower_bound,
+    bool beta_is_raw,
+    const std::optional<at::Tensor>& track_state,
+    const std::optional<at::Tensor>& track_chunk_idx,
+    double eps = 1e-6);
+
 // weight prepack
 at::Tensor convert_weight_packed(at::Tensor& weight);
 
@@ -621,15 +640,16 @@ at::Tensor fused_sigmoid_gating_delta_rule_update_cpu(
     at::Tensor& initial_state_source,
     const at::Tensor& initial_state_indices,
     const at::Tensor& cu_seqlens,
-    bool use_qk_l2norm_in_kernel = true,
-    double softplus_beta = 1.0,
-    double softplus_threshold = 20.0,
-    bool is_kda = false,
-    bool disable_state_update = false,
-    const std::optional<at::Tensor>& intermediate_states_buffer = std::nullopt,
-    const std::optional<at::Tensor>& intermediate_state_indices = std::nullopt,
-    int64_t cache_steps = 0,
-    const std::optional<at::Tensor>& retrieve_parent_token = std::nullopt);
+    bool use_qk_l2norm_in_kernel,
+    double softplus_beta,
+    double softplus_threshold,
+    bool is_kda,
+    std::optional<double> lower_bound,
+    bool disable_state_update,
+    const std::optional<at::Tensor>& intermediate_states_buffer,
+    const std::optional<at::Tensor>& intermediate_state_indices,
+    std::optional<int64_t> cache_steps,
+    const std::optional<at::Tensor>& retrieve_parent_token);
 // fused_gdn_gating
 std::tuple<at::Tensor, at::Tensor>
 fused_gdn_gating_cpu(const at::Tensor& A_log, const at::Tensor& a, const at::Tensor& b, const at::Tensor& dt_bias);
@@ -914,6 +934,15 @@ TORCH_LIBRARY_FRAGMENT(sgl_kernel, m) {
       "bool use_qk_l2norm_in_kernel, Tensor initial_state_indices, float eps=1e-6) -> Tensor");
   m.impl("chunk_gated_delta_rule_cpu", torch::kCPU, &chunk_gated_delta_rule_cpu);
 
+  m.def(
+      "chunk_kda_cpu(Tensor query, Tensor key, Tensor value, Tensor g, Tensor beta, "
+      "float? scale, Tensor(a!) initial_state, Tensor initial_state_indices, "
+      "Tensor cu_seqlens, bool use_qk_l2norm_in_kernel=False, "
+      "Tensor? A_log=None, Tensor? dt_bias=None, float? lower_bound=None, "
+      "bool beta_is_raw=False, Tensor(b!)? track_state=None, "
+      "Tensor? track_chunk_idx=None, float eps=1e-6) -> Tensor");
+  m.impl("chunk_kda_cpu", torch::kCPU, &chunk_kda_cpu);
+
   // weight prepack
   m.def("convert_weight_packed(Tensor weight) -> Tensor");
   m.impl("convert_weight_packed", torch::kCPU, &convert_weight_packed);
@@ -1113,11 +1142,10 @@ TORCH_LIBRARY_FRAGMENT(sgl_kernel, m) {
   // fused_sigmoid_gating_delta_rule_update
   m.def(
       "fused_sigmoid_gating_delta_rule_update_cpu(Tensor A_log, Tensor dt_bias, Tensor q, Tensor k, Tensor v, Tensor "
-      "a, Tensor b, Tensor(a!) initial_state_source, Tensor initial_state_indices, Tensor cu_seqlens, "
-      "bool use_qk_l2norm_in_kernel=True, float softplus_beta=1.0, float softplus_threshold=20.0, "
-      "bool is_kda=False, bool disable_state_update=False, "
-      "Tensor(b!)? intermediate_states_buffer=None, Tensor? intermediate_state_indices=None, "
-      "int cache_steps=0, Tensor? retrieve_parent_token=None) -> Tensor");
+      "a, Tensor b, Tensor(a!) initial_state_source, Tensor initial_state_indices, Tensor cu_seqlens, bool "
+      "use_qk_l2norm_in_kernel, float softplus_beta=1.0, float softplus_threshold=20.0, bool is_kda=False, "
+      "float? lower_bound=None, bool disable_state_update=False, Tensor(b!)? intermediate_states_buffer=None, "
+      "Tensor? intermediate_state_indices=None, int? cache_steps=None, Tensor? retrieve_parent_token=None) -> Tensor");
   m.impl("fused_sigmoid_gating_delta_rule_update_cpu", torch::kCPU, &fused_sigmoid_gating_delta_rule_update_cpu);
   // fused_gdn_gating
   m.def("fused_gdn_gating_cpu(Tensor A_log, Tensor a, Tensor b, Tensor dt_bias) -> (Tensor, Tensor)");
