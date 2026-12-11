@@ -55,6 +55,7 @@ from sglang.srt.layers.quantization.compressed_tensors.schemes import (
     CompressedTensorsW8A8MXFp8,
     CompressedTensorsW8A16Fp8,
     CompressedTensorsWNA16,
+    CompressedTensorsWNA16CPUMoE,
     CompressedTensorsWNA16MoE,
     CompressedTensorsWNA16TritonMoE,
     NPUCompressedTensorsW4A8Int8DynamicMoE,
@@ -1054,6 +1055,11 @@ class CompressedTensorsConfig(QuantizationConfig):
                     and get_moe_runner_backend().is_flashinfer_trtllm()
                 ):
                     return CompressedTensorsMxInt4MoE(self, weight_quant=weight_quant)
+                elif _is_cpu:
+                    logger.info_once("Using CompressedTensorsWNA16CPUMoE")
+                    return CompressedTensorsWNA16CPUMoE(
+                        self, weight_quant=weight_quant
+                    )
                 elif _is_hip:
                     logger.info_once("Using CompressedTensorsWNA16TritonMoE (ROCm)")
                     return CompressedTensorsWNA16TritonMoE(

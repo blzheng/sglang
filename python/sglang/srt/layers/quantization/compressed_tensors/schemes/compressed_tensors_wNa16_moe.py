@@ -43,6 +43,7 @@ if TYPE_CHECKING:
 
 __all__ = [
     "CompressedTensorsWNA16MoE",
+    "CompressedTensorsWNA16CPUMoE",
     "CompressedTensorsWNA16TritonMoE",
     "NPUCompressedTensorsW4A16Int4DynamicMoE",
 ]
@@ -519,6 +520,88 @@ class CompressedTensorsWNA16MoE(CompressedTensorsMoEScheme):
             workspace=layer.workspace,
         )
         return StandardCombineInput(hidden_states=output)
+
+
+class CompressedTensorsWNA16CPUMoE(CompressedTensorsWNA16MoE):
+    """Symmetric INT4 group-quantized (pack-quantized) MoE on Intel AMX CPUs.
+
+    The checkpoint layout matches GPTQ (int32 packed along K, one scale per
+    group), so the weights are handed to the same AMX INT4 kernels the GPTQ CPU
+    path uses.
+    """
+
+    def __init__(self, quant_config, weight_quant, num_gpu_experts: int = -1):
+        super().__init__(quant_config, weight_quant, num_gpu_experts)
+        if self.num_bits != 4 or not self.sym or self.actorder not in (None, "static"):
+            raise ValueError(
+                "The CPU WNA16 MoE path only supports symmetric 4-bit group "
+                "quantization without activation reordering."
+            )
+        self._kernel = None
+
+    @classmethod
+    def get_min_capability(cls) -> int:
+        return 0
+
+    def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
+        if getattr(layer, "is_cpu_converted", False):
+            return
+        from types import SimpleNamespace
+
+        from sglang.srt.hardware_backend.cpu.quantization.gptq_kernels import (
+            GPTQIntelAMXMoEKernel,
+        )
+
+        for w in ("w13", "w2"):
+            packed = getattr(layer, f"{w}_weight_packed").data
+            scales = getattr(layer, f"{w}_weight_scale").data.to(torch.bfloat16)
+            # Only used for shape: the symmetric flag pins the zero point to 8.
+            qzeros = torch.zeros(
+                scales.shape[0],
+                scales.shape[1],
+                scales.shape[2] // self.packed_factor,
+                dtype=torch.int32,
+            )
+            setattr(layer, f"{w}_qweight", torch.nn.Parameter(packed, requires_grad=False))
+            setattr(layer, f"{w}_qzeros", torch.nn.Parameter(qzeros, requires_grad=False))
+            setattr(layer, f"{w}_scales", torch.nn.Parameter(scales, requires_grad=False))
+        if self._kernel is None:
+            self._kernel = GPTQIntelAMXMoEKernel(SimpleNamespace(is_sym=True))
+        self._kernel.process_weights_after_loading(layer)
+        for name in (
+            "w13_weight_packed",
+            "w2_weight_packed",
+            "w13_weight_scale",
+            "w2_weight_scale",
+            "w13_weight_g_idx",
+            "w2_weight_g_idx",
+            "w13_g_idx_sort_indices",
+            "w2_g_idx_sort_indices",
+        ):
+            if hasattr(layer, name):
+                setattr(layer, name, None)
+        layer.is_cpu_converted = True
+
+    def create_moe_runner(
+        self, layer: torch.nn.Module, moe_runner_config: MoeRunnerConfig
+    ):
+        self.moe_runner_config = moe_runner_config
+        if self._kernel is None:
+            from types import SimpleNamespace
+
+            from sglang.srt.hardware_backend.cpu.quantization.gptq_kernels import (
+                GPTQIntelAMXMoEKernel,
+            )
+
+            self._kernel = GPTQIntelAMXMoEKernel(SimpleNamespace(is_sym=True))
+        self._kernel.create_moe_runner(layer, moe_runner_config)
+
+    def apply_weights(
+        self,
+        layer: torch.nn.Module,
+        dispatch_output: StandardDispatchOutput,
+    ) -> CombineInput:
+        return self._kernel.apply(layer, dispatch_output)
 
 
 class CompressedTensorsWNA16TritonMoE(CompressedTensorsWNA16MoE):

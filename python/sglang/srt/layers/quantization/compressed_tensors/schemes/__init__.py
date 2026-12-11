@@ -30,6 +30,7 @@ from .compressed_tensors_wNa16 import (
     XPUCompressedTensorsWNA16,
 )
 from .compressed_tensors_wNa16_moe import (
+    CompressedTensorsWNA16CPUMoE,
     CompressedTensorsWNA16MoE,
     CompressedTensorsWNA16TritonMoE,
     NPUCompressedTensorsW4A16Int4DynamicMoE,
@@ -49,6 +50,7 @@ __all__ = [
     "CompressedTensorsWNA16",
     "XPUCompressedTensorsWNA16",
     "CompressedTensorsWNA16MoE",
+    "CompressedTensorsWNA16CPUMoE",
     "CompressedTensorsWNA16TritonMoE",
     "NPUCompressedTensorsW4A16Int4DynamicMoE",
     "WNA16_SUPPORTED_BITS",
