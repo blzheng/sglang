@@ -12,7 +12,7 @@ from sglang.srt.layers.hc_mix_flydsl import (
     flydsl_hc_mix_weights_supported,
     weight_cache_key,
 )
-from sglang.srt.utils import is_cpu, is_npu
+from sglang.srt.utils import cpu_has_amx_support, is_cpu, is_npu
 
 _is_npu = is_npu()
 _is_cpu = is_cpu()
@@ -311,15 +311,28 @@ class GatedResidual(nn.Module):
 
     def pack_cpu_weights(self) -> None:
         """Repack the HC linear weights in place for hc_linear_cpu (CPU only)."""
-        if not _is_cpu:
+        if not _is_cpu or not cpu_has_amx_support():
+            return
+        names = ("input_mix_weight_down", "input_mix_weight_up", "block_inject_weight")
+        linears = [getattr(self, name, None) for name in names]
+        # hc_pack_weight / hc_linear_cpu need bf16 weights with K a multiple of 32;
+        # otherwise keep the torch path.
+        if any(
+            linear is not None
+            and (
+                linear.weight.dtype != torch.bfloat16
+                or linear.weight.dim() != 2
+                or linear.weight.shape[1] % 32 != 0
+            )
+            for linear in linears
+        ):
             return
         fuse_mix = (
             self.hc_count <= 8
             and self.hidden_size % 32 == 0
             and self.params_dtype == torch.bfloat16
         )
-        for name in ("input_mix_weight_down", "input_mix_weight_up", "block_inject_weight"):
-            linear = getattr(self, name, None)
+        for name, linear in zip(names, linears):
             if linear is None:
                 continue
             weight = linear.weight.data.contiguous()
