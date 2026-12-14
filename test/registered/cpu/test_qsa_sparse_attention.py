@@ -234,6 +234,18 @@ class TestGroupedGemmaRMSNorm(CustomTestCase):
         ref = (ref * (1.0 + weight)).to(torch.float16)
         torch.testing.assert_close(out.float(), ref.float(), atol=1e-2, rtol=1e-2)
 
+    def test_same_dtype_weight(self):
+        for group_size in (2560, 75):
+            x = torch.randn(3, 2 * group_size, dtype=torch.bfloat16)
+            weight = (torch.randn(2 * group_size) * 0.1).to(torch.bfloat16)
+            out = torch.ops.sgl_kernel.grouped_gemma_rmsnorm_cpu(
+                x, weight, group_size, 1e-6
+            )
+            ref = torch.ops.sgl_kernel.grouped_gemma_rmsnorm_cpu(
+                x, weight.float(), group_size, 1e-6
+            )
+            torch.testing.assert_close(out, ref, atol=0, rtol=0)
+
 
 class TestCompileFakeOps(CustomTestCase):
     def test_fake_shapes_match_real(self):
