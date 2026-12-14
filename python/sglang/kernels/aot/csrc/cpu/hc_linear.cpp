@@ -191,7 +191,13 @@ inline void choose_brgemm_split(
   }
 }
 
-// Large-M path: AMX brgemm over [M blocks, N blocks (, K splits)] with the epilogue on the fp32 tile.
+// Row block for hc_brgemm_impl. With K = 8192 the 32-column weight block stays hot in L2 while small row blocks
+// stream; measured 1.1-5x faster than larger row blocks or splitting K across threads for M = 9..8000.
+inline int64_t hc_block_m(int64_t M) {
+  return M <= 64 ? kMinBlockM : kBlockM;
+}
+
+// Large-M path: AMX brgemm over [M blocks, N blocks] with the epilogue on the fp32 tile.
 void hc_brgemm_impl(
     at::BFloat16* out,
     const at::BFloat16* x,
@@ -203,65 +209,24 @@ void hc_brgemm_impl(
     int act,
     float scale) {
   const int64_t NB = div_up(npad, kBlockN);
-  const int64_t nth = at::get_num_threads();
-  int64_t BM, KS;
-  choose_brgemm_split(M, NB, K, nth, std::min(npad, kBlockN), /* allow_split_k */ true, BM, KS);
+  const int64_t BM = hc_block_m(M);
   const int64_t MB = div_up(M, BM);
-  if (KS == 1) {
-    parallel_2d(static_cast<int>(MB), static_cast<int>(NB), [&](int64_t mb0, int64_t mb1, int64_t nb0, int64_t nb1) {
-      alignas(64) float Ctmp[kBlockMMax * kBlockN];
-      loop_2d<at::BFloat16>(mb0, mb1, nb0, nb1, kBlockN * K, [&](int64_t mb, int64_t nb, int64_t) {
-        const int64_t m0 = mb * BM;
-        const int64_t msize = std::min(M - m0, BM);
-        const int64_t width = block_width(npad, nb);
-        at::native::cpublas::brgemm(
-            msize, width, K, K, width, kBlockN, /* add_C */ false, x + m0 * K, wp + nb * kBlockN * K, Ctmp);
-        const int64_t ncols = std::min(width, N - nb * kBlockN);
-        for (int64_t m = 0; m < msize; ++m) {
-          epilogue_store(Ctmp + m * kBlockN, out + (m0 + m) * N + nb * kBlockN, ncols, act, scale);
-        }
-      });
-      at::native::cpublas::brgemm_release();
-    });
-    return;
-  }
-
-  // Split K: tasks write fp32 partials [KS][M][NB * 32], then rows are reduced and finished.
-  const int64_t units = K / TILE_K;
-  const int64_t ldp = NB * kBlockN;
-  std::vector<float> part(static_cast<size_t>(KS * M * ldp));
-  float* pp = part.data();
-  at::parallel_for(0, MB * NB * KS, 1, [&](int64_t t0, int64_t t1) {
-    for (int64_t t = t0; t < t1; ++t) {
-      const int64_t ks = t % KS;
-      const int64_t nb = (t / KS) % NB;
-      const int64_t mb = t / (KS * NB);
+  parallel_2d(static_cast<int>(MB), static_cast<int>(NB), [&](int64_t mb0, int64_t mb1, int64_t nb0, int64_t nb1) {
+    alignas(64) float Ctmp[kBlockM * kBlockN];
+    loop_2d<at::BFloat16>(mb0, mb1, nb0, nb1, kBlockN * K, [&](int64_t mb, int64_t nb, int64_t) {
       const int64_t m0 = mb * BM;
       const int64_t msize = std::min(M - m0, BM);
       const int64_t width = block_width(npad, nb);
-      const int64_t k0 = (units * ks / KS) * TILE_K;
-      const int64_t k1 = (units * (ks + 1) / KS) * TILE_K;
       at::native::cpublas::brgemm(
-          msize, width, k1 - k0, K, width, ldp, /* add_C */ false, x + m0 * K + k0,
-          wp + nb * kBlockN * K + k0 * width, pp + (ks * M + m0) * ldp + nb * kBlockN);
-    }
+          msize, width, K, K, width, kBlockN, /* add_C */ false, x + m0 * K, wp + nb * kBlockN * K, Ctmp);
+      const int64_t ncols = std::min(width, N - nb * kBlockN);
+      for (int64_t m = 0; m < msize; ++m) {
+        epilogue_store(Ctmp + m * kBlockN, out + (m0 + m) * N + nb * kBlockN, ncols, act, scale);
+      }
+    });
     at::native::cpublas::brgemm_release();
   });
-  at::parallel_for(0, M, 1, [&](int64_t m0, int64_t m1) {
-    std::vector<float> sum(ldp);
-    for (int64_t m = m0; m < m1; ++m) {
-      std::copy(pp + m * ldp, pp + m * ldp + N, sum.begin());
-      for (int64_t ks = 1; ks < KS; ++ks) {
-        const float* p = pp + (ks * M + m) * ldp;
-        for (int64_t c = 0; c < N; ++c) {
-          sum[c] += p[c];
-        }
-      }
-      epilogue_store(sum.data(), out + m * N, N, act, scale);
-    }
-  });
 }
-
 
 // Mix epilogue for one 32-column j block of one row: out[j] = mean_c(bf16(sigmoid(scale * acc[c][j])) * xn[c][j]).
 // acc holds hc consecutive 32-float rows (stride acc_stride); xn points at x_normed[row, j0] (branch stride hs).
