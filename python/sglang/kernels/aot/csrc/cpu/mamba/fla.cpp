@@ -2800,7 +2800,13 @@ at::Tensor fused_sigmoid_gating_delta_rule_update_cpu(
   at::Tensor A_log_contig = A_log.contiguous();
   at::Tensor a_contig = a.contiguous();
   at::Tensor b_contig = b.contiguous();
-  at::Tensor dt_bias_float = dt_bias.to(at::kFloat).contiguous();
+  // dt_bias is tiny; convert it without an aten dispatch on every decode step.
+  at::Tensor dt_bias_contig = dt_bias.contiguous();
+  std::vector<float> dt_bias_float(dt_bias_contig.numel());
+  AT_DISPATCH_FLOATING_TYPES_AND2(at::kBFloat16, at::kHalf, dt_bias_contig.scalar_type(), "dt_bias_to_float", [&] {
+    const scalar_t* src = dt_bias_contig.data_ptr<scalar_t>();
+    for (size_t i = 0; i < dt_bias_float.size(); ++i) dt_bias_float[i] = static_cast<float>(src[i]);
+  });
 
   const bool has_lower_bound = lower_bound.has_value();
   const float lower_bound_val = has_lower_bound ? static_cast<float>(*lower_bound) : 0.0f;
@@ -2814,7 +2820,7 @@ at::Tensor fused_sigmoid_gating_delta_rule_update_cpu(
               v.data_ptr<scalar_t>(),
               A_log_contig.data_ptr<param_t>(),
               a_contig.data_ptr<scalar_t>(),
-              dt_bias_float.data_ptr<float>(),
+              dt_bias_float.data(),
               b_contig.data_ptr<scalar_t>(),
               initial_state_indices.data_ptr<int32_t>(),
               cu_seqlens_ptr,
