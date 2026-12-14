@@ -458,6 +458,97 @@ void causal_conv1d_update_kernel_impl(
   });
 }
 
+// Chain target-verify update in a single parallel region. Every step is
+// column-local, so one [batch, dim-block] task convolves all `seqlen` tokens,
+// caches each token's post-step window and advances conv_states.
+//
+// input / out : [batch, seqlen, dim] token-major
+// icw         : [cache_size, icw_steps, dim, width - 1] or nullptr
+template <typename scalar_t>
+void causal_conv1d_update_chain_kernel_impl(
+    scalar_t* __restrict__ out,
+    const scalar_t* __restrict__ input,
+    scalar_t* __restrict__ conv_states,
+    const scalar_t* __restrict__ weight,
+    const scalar_t* __restrict__ bias,
+    const int32_t* __restrict__ conv_indices,
+    scalar_t* __restrict__ icw,
+    const int32_t* __restrict__ icw_indices,
+    int64_t icw_steps,
+    bool silu_activation,
+    int64_t batch,
+    int64_t dim,
+    int64_t seqlen,
+    int64_t width) {
+  constexpr int64_t BLOCK_N = block_size_n() * 2;
+  const int64_t NB = div_up(dim, BLOCK_N);
+  const int64_t state_len = width - 1;
+  const int64_t entry_size = dim * state_len;
+  const bool has_conv_states = true;
+  const bool has_initial_states_value = true;
+
+  AT_DISPATCH_BOOL2(bias != nullptr, has_bias, silu_activation, has_silu, [&] {
+    at::parallel_for(0, batch * NB, 0, [&](int64_t begin, int64_t end) {
+      int64_t bs{0}, nb{0};
+      data_index_init(begin, bs, batch, nb, NB);
+
+      for (int64_t i = begin; i < end; ++i) {
+        const int32_t conv_state_index = conv_indices != nullptr ? conv_indices[bs] : bs;
+        if (conv_state_index < 0) {
+          data_index_step(bs, batch, nb, NB);
+          continue;
+        }
+        const int64_t nb_start = nb * BLOCK_N;
+        const int64_t nb_size = std::min(dim - nb_start, BLOCK_N);
+        const int64_t mb_start = 0;
+        const int64_t mb_size = seqlen;
+        const scalar_t* in_b = input + bs * seqlen * dim;
+        scalar_t* state = conv_states + conv_state_index * state_len * dim;
+
+        switch (width << 4 | nb_size >> 4) {
+          case 0x42:
+            LAUNCH_TINYGEMM_KERNEL(4, 32);
+            break;
+          case 0x44:
+            LAUNCH_TINYGEMM_KERNEL(4, 64);
+            break;
+          default:
+            TORCH_CHECK(false, "Unexpected block size, ", width, " x ", nb_size);
+        }
+
+        // position p < 0 refers to the committed history held in conv_states
+        auto at_pos = [&](int64_t p, int64_t d) -> scalar_t {
+          return p < 0 ? state[(p + state_len) * dim + d] : in_b[p * dim + d];
+        };
+
+        if (icw != nullptr) {
+          const int32_t idx = icw_indices[bs];
+          if (idx >= 0) {
+            for (int64_t t = 0; t < seqlen; ++t) {
+              scalar_t* dst = icw + (idx * icw_steps + t) * entry_size;
+              for (int64_t d = nb_start; d < nb_start + nb_size; ++d) {
+                for (int64_t w = 0; w < state_len; ++w) {
+                  dst[d * state_len + w] = at_pos(t - state_len + 1 + w, d);
+                }
+              }
+            }
+          }
+        }
+
+        // ascending w reads only not-yet-overwritten slots (source index > target)
+        for (int64_t w = 0; w < state_len; ++w) {
+          const int64_t p = seqlen - state_len + w;
+          for (int64_t d = nb_start; d < nb_start + nb_size; ++d) {
+            state[w * dim + d] = at_pos(p, d);
+          }
+        }
+
+        data_index_step(bs, batch, nb, NB);
+      }
+    });
+  });
+}
+
 // Store one token's conv window for the post-verify rollback. `cols` lists the
 // window columns oldest-first, each a [dim] slice of a dim-contiguous source;
 // the destination entry is [dim, state_len], so the copy transposes.
@@ -963,52 +1054,28 @@ at::Tensor causal_conv1d_update_cpu(
     return out_token_major.transpose(1, 2);
   }
 
-  // Chain (topk <= 1) target verify: one draft token per step, updating
-  // conv_state after each. The output is allocated token-major and returned as
-  // its [batch, dim, seqlen] transpose, so the caller's
+  // Chain (topk <= 1) target verify: the output is allocated token-major and
+  // returned as its [batch, dim, seqlen] transpose, so the caller's
   // `.transpose(1, 2).view(...)` stays a zero-copy view.
+  // no-op for the verify call site's transpose view; copies otherwise
+  at::Tensor x_token_major = x.transpose(1, 2).contiguous();
   at::Tensor out_token_major = at::empty({batch, seqlen, dim}, x.options());
-  AT_DISPATCH_REDUCED_FLOATING_TYPES(scalar_type, "causal_conv1d_update_kernel_impl", [&] {
-    const int32_t* csi_ptr = conditional_data_ptr<int32_t>(conv_state_indices);
-    scalar_t* icw_ptr = cache_intermediate ? intermediate_conv_window.value().data_ptr<scalar_t>() : nullptr;
-    const scalar_t* cs_ptr = conv_states.data_ptr<scalar_t>();
-    const int64_t entry_size = dim * state_len;
-
-    for (int64_t t = 0; t < seqlen; ++t) {
-      auto x_t = x.select(2, t).contiguous();
-      auto out_t = at::empty({batch, dim}, x_t.options());
-      causal_conv1d_update_kernel_impl<scalar_t>(
-          out_t.data_ptr<scalar_t>(),
-          x_t.data_ptr<scalar_t>(),
-          conv_states.data_ptr<scalar_t>(),
-          packed_w.data_ptr<scalar_t>(),
-          conditional_data_ptr<scalar_t>(bias),
-          csi_ptr,
-          silu_activation,
-          batch,
-          dim,
-          1,
-          width);
-
-      if (icw_ptr != nullptr) {
-        at::parallel_for(0, batch, 0, [&](int64_t begin, int64_t end) {
-          std::vector<const scalar_t*> cols(state_len);
-          for (int64_t b = begin; b < end; ++b) {
-            int32_t idx = intermediate_indices_ptr[b];
-            int32_t cs_idx = csi_ptr ? csi_ptr[b] : static_cast<int32_t>(b);
-            // a padded row has no window to cache, and no slot to cache it in
-            if (idx < 0 || cs_idx < 0) continue;
-            const scalar_t* row = cs_ptr + cs_idx * entry_size;
-            for (int64_t w = 0; w < state_len; ++w) {
-              cols[w] = row + w * dim;
-            }
-            store_intermediate_conv_window<scalar_t>(
-                icw_ptr + (idx * icw_steps + t) * entry_size, cols.data(), dim, state_len);
-          }
-        });
-      }
-      out_token_major.select(1, t).copy_(out_t);
-    }
+  AT_DISPATCH_REDUCED_FLOATING_TYPES(scalar_type, "causal_conv1d_update_chain_kernel_impl", [&] {
+    causal_conv1d_update_chain_kernel_impl<scalar_t>(
+        out_token_major.data_ptr<scalar_t>(),
+        x_token_major.data_ptr<scalar_t>(),
+        conv_states.data_ptr<scalar_t>(),
+        packed_w.data_ptr<scalar_t>(),
+        conditional_data_ptr<scalar_t>(bias),
+        conditional_data_ptr<int32_t>(conv_state_indices),
+        cache_intermediate ? intermediate_conv_window.value().data_ptr<scalar_t>() : nullptr,
+        intermediate_indices_ptr,
+        icw_steps,
+        silu_activation,
+        batch,
+        dim,
+        seqlen,
+        width);
   });
   return out_token_major.transpose(1, 2);
 }
