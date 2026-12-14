@@ -102,7 +102,8 @@ inline void pack_vnni<uint8_t>(uint8_t* __restrict__ packed, const uint8_t* __re
   }
 }
 
-template <typename scalar_t, bool has_bias>
+// out = sigmoid(input + bias) * mul, or out += ... when accumulate
+template <typename scalar_t, bool has_bias, bool accumulate = false>
 inline void scalar_sigmoid_and_mul(
     scalar_t* __restrict__ out,
     const float* __restrict__ input,
@@ -125,7 +126,13 @@ inline void scalar_sigmoid_and_mul(
   constexpr int kVecSize = bVec::size();
   for (int d = 0; d < SIZE; d += kVecSize) {
     auto [m_fvec0, m_fvec1] = load_float_vec2(mul + d);
-    bVec out_vec = convert_from_float_ext<scalar_t>(m_fvec0 * X, m_fvec1 * X);
+    fVec r0 = m_fvec0 * X, r1 = m_fvec1 * X;
+    if constexpr (accumulate) {
+      auto [o_fvec0, o_fvec1] = load_float_vec2(out + d);
+      r0 = r0 + o_fvec0;
+      r1 = r1 + o_fvec1;
+    }
+    bVec out_vec = convert_from_float_ext<scalar_t>(r0, r1);
     out_vec.store(out + d);
   }
 }
@@ -452,7 +459,8 @@ void weight_packed_linear_kernel_impl(
     int64_t N,
     int64_t K,
     int64_t mat1_strideM,
-    int64_t out_strideM) {
+    int64_t out_strideM,
+    bool accumulate = false) {
   constexpr int64_t BLOCK_M = block_size_m();
   constexpr int64_t BLOCK_N = block_size_n();
   const int64_t MB = div_up(M, BLOCK_M);
@@ -460,7 +468,7 @@ void weight_packed_linear_kernel_impl(
 
   const bool use_brgemm = true;  // TODO: add intrinsic path
   // parallel on [MB, NB]
-  AT_DISPATCH_BOOL(bias != nullptr, has_bias, [&] {
+  AT_DISPATCH_BOOL2(bias != nullptr, has_bias, accumulate, acc, [&] {
     parallel_2d(MB, NB, [&](int64_t mb0, int64_t mb1, int64_t nb0, int64_t nb1) {
       // for brgemm, use float32 for accumulate
       alignas(64) float Atmp[BLOCK_M * K];
@@ -490,7 +498,7 @@ void weight_packed_linear_kernel_impl(
 
         if (post_mul_mat != nullptr) {
           for (int64_t m = 0; m < mb_size; ++m) {
-            scalar_sigmoid_and_mul<scalar_t, has_bias>(
+            scalar_sigmoid_and_mul<scalar_t, has_bias, acc>(
                 out + mb_start * out_strideM + nb_start + m * out_strideM,
                 Ctmp + m * BLOCK_N,
                 bias + nb_start,
@@ -783,4 +791,51 @@ at::Tensor fused_linear_sigmoid_mul(
   });
 
   return out;
+}
+
+// acc += sigmoid(mat1 @ mat2 + bias) * post_mul_mat, in place
+// mat1 : [M, K], mat2 : packed float [K, 1], post_mul_mat / acc : [M, D] contiguous
+void fused_linear_sigmoid_mul_add_(
+    at::Tensor& mat1,
+    at::Tensor& mat2,
+    const std::optional<at::Tensor>& bias,
+    bool is_vnni,
+    const at::Tensor& post_mul_mat,
+    at::Tensor& acc) {
+  auto packed_w = is_vnni ? mat2 : convert_weight_packed(mat2);
+  TORCH_CHECK(packed_w.scalar_type() == at::kFloat, "fused_linear_sigmoid_mul_add_ requires packed float weight");
+  CHECK_LAST_DIM_CONTIGUOUS_INPUT(mat1);
+  CHECK_INPUT(mat2);
+  CHECK_INPUT(post_mul_mat);
+  CHECK_INPUT(acc);
+  CHECK_DIM(2, mat1);
+  CHECK_DIM(2, mat2);
+  const int64_t M = mat1.size(0);
+  const int64_t K = mat1.size(1);
+  const int64_t N = mat2.size(1);
+  const int64_t D = post_mul_mat.size(-1);
+  TORCH_CHECK(N == 1 && D % 32 == 0, "fused_linear_sigmoid_mul_add_: expect a [K, 1] gate and size(-1) % 32 == 0");
+  TORCH_CHECK(post_mul_mat.numel() == M * D && acc.numel() == M * D, "fused_linear_sigmoid_mul_add_: shape mismatch");
+  TORCH_CHECK(
+      acc.scalar_type() == mat1.scalar_type() && post_mul_mat.scalar_type() == mat1.scalar_type(),
+      "fused_linear_sigmoid_mul_add_: dtype mismatch");
+  const float* bias_data = nullptr;
+  if (bias.has_value()) {
+    CHECK_EQ(bias.value().size(0), N);
+    bias_data = bias.value().data_ptr<float>();
+  }
+  AT_DISPATCH_REDUCED_FLOATING_TYPES(mat1.scalar_type(), "fused_linear_sigmoid_mul_add_", [&] {
+    weight_packed_linear_kernel_impl<scalar_t>(
+        acc.data_ptr<scalar_t>(),
+        mat1.data_ptr<scalar_t>(),
+        packed_w.data_ptr<float>(),
+        bias_data,
+        post_mul_mat.data_ptr<scalar_t>(),
+        M,
+        N,
+        K,
+        mat1.stride(0),
+        D,
+        /* accumulate */ true);
+  });
 }

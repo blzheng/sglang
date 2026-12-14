@@ -77,7 +77,7 @@ class TestGemm(CustomTestCase):
         has_bias=[False, True],
         use_post_sigmul=[False, True],
     )
-    def bf16_gemm_with_small_oc(self, M, N, K, has_bias, use_post_sigmul):
+    def test_bf16_gemm_with_small_oc(self, M, N, K, has_bias, use_post_sigmul):
         use_post_sigmul = use_post_sigmul and N == 1
         mat_mul = (
             None if not use_post_sigmul else torch.randn(M, 2 * K, dtype=torch.bfloat16)
@@ -107,6 +107,19 @@ class TestGemm(CustomTestCase):
             )
         atol = rtol = precision[ref.dtype]
         torch.testing.assert_close(ref, out, atol=atol, rtol=rtol)
+        if use_post_sigmul:
+            acc = torch.randn(M, 2 * K, dtype=torch.bfloat16)
+            expect = acc.float() + ref.float()
+            torch.ops.sgl_kernel.fused_linear_sigmoid_mul_add_(
+                mat1,
+                torch.ops.sgl_kernel.convert_weight_packed(mat2),
+                bias if has_bias else None,
+                True,
+                mat_mul,
+                acc,
+            )
+            # expect is built from the bf16-rounded ref: allow one bf16 ulp of the operands
+            torch.testing.assert_close(acc.float(), expect, atol=2e-2, rtol=rtol)
 
     @parametrize(M=[2, 128], N=[32 * 12], K=[32 * 17], has_bias=[False, True])
     def test_int8_gemm(self, M, N, K, has_bias):

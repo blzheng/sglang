@@ -854,6 +854,12 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
             and not use_intel_amx_backend(self.shared_expert_gate)
             and not is_npu()
         )
+        # CPU: fold the sigmoid gate and the add into one in-place kernel on the routed output.
+        use_cpu_fused_gate_add = (
+            self.shared_expert_gate is not None
+            and use_intel_amx_backend(self.shared_expert_gate)
+            and not defer_finalize
+        )
 
         if hidden_states.shape[0] == 0:
             # M=0 guard for idle DP ranks: skip shared_experts and gate
@@ -879,7 +885,10 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
             )
         else:
             shared_output = self._forward_shared_experts(
-                hidden_states, apply_gate=not use_fused_gate and not defer_finalize
+                hidden_states,
+                apply_gate=not use_fused_gate
+                and not defer_finalize
+                and not use_cpu_fused_gate_add,
             )
             if defer_finalize and shared_output is not None:
                 shared_output = self._gate_shared_output_out_of_place(
@@ -904,7 +913,16 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
             )
 
         if shared_output is not None:
-            if use_fused_gate:
+            if use_cpu_fused_gate_add:
+                torch.ops.sgl_kernel.fused_linear_sigmoid_mul_add_(
+                    hidden_states,
+                    self.shared_expert_gate.weight,
+                    self.shared_expert_gate.bias,
+                    True,
+                    shared_output,
+                    final_hidden_states,
+                )
+            elif use_fused_gate:
                 fused_gate_sigmoid_mul_add(
                     hidden_states,
                     self.shared_expert_gate.weight.squeeze(),
