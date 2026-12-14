@@ -795,6 +795,10 @@ def register_fake_ops(tp_size: int):
     def _(block, res, inj):
         return torch.empty_like(res)
 
+    @register_cpu_compile_fake("hc_combine_apply_norm_cpu")
+    def _(block, res, inj, norm_weight, eps):
+        return torch.empty_like(res), torch.empty_like(res)
+
     @register_cpu_compile_fake("mxfp8_embedding_cpu")
     def _(ids, weight, scale, mask):
         return weight.new_empty((*ids.shape, weight.shape[1]), dtype=torch.bfloat16)

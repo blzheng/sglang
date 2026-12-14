@@ -37,6 +37,23 @@ class TestHcLinear(CustomTestCase):
         self.assertEqual(out.shape, (M, N))
         torch.testing.assert_close(out, ref, atol=2e-2, rtol=2e-2)
 
+    @parametrize(M=[1, 7, 128], hc=[4, 5], w_dtype=[torch.bfloat16, torch.float32])
+    def test_hc_combine_apply_norm(self, M, hc, w_dtype):
+        hs, eps = 256, 1e-6
+        block = torch.randn(M, hs, dtype=torch.bfloat16)
+        res = torch.randn(M, hc * hs, dtype=torch.bfloat16)
+        inj = torch.rand(M, hc, dtype=torch.bfloat16) * 2
+        weight = (torch.randn(hc * hs) * 0.1).to(w_dtype)
+        combined, normed = torch.ops.sgl_kernel.hc_combine_apply_norm_cpu(
+            block, res, inj, weight, eps
+        )
+        ref = torch.ops.sgl_kernel.hc_combine_apply_cpu(block, res, inj)
+        ref_normed = torch.ops.sgl_kernel.grouped_gemma_rmsnorm_cpu(
+            ref, weight, hs, eps
+        )
+        torch.testing.assert_close(combined, ref, atol=0, rtol=0)
+        torch.testing.assert_close(normed, ref_normed, atol=1e-2, rtol=1e-2)
+
 
 if __name__ == "__main__":
     unittest.main()

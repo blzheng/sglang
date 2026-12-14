@@ -406,3 +406,70 @@ at::Tensor hc_combine_apply_cpu(const at::Tensor& block, const at::Tensor& res, 
   });
   return out;
 }
+
+/**
+ * \brief hc_combine_apply_cpu followed by a per-branch Gemma RMSNorm of the result
+ *        (GroupedGemmaRMSNorm with group_size == hs), in one pass.
+ * \param block [M, hs] bf16 block output.
+ * \param res [M, hc * hs] bf16 residual.
+ * \param inj [M, hc] bf16 injection weights.
+ * \param norm_weight [hc * hs] bf16 or fp32 norm weight (scaled by 1 + w).
+ * \param eps variance epsilon.
+ * \return (combined, normalized), both [M, hc * hs] bf16.
+ */
+std::tuple<at::Tensor, at::Tensor> hc_combine_apply_norm_cpu(
+    const at::Tensor& block, const at::Tensor& res, const at::Tensor& inj, const at::Tensor& norm_weight, double eps) {
+  CHECK_INPUT(block);
+  CHECK_INPUT(res);
+  CHECK_INPUT(inj);
+  CHECK_INPUT(norm_weight);
+  TORCH_CHECK(
+      block.scalar_type() == at::kBFloat16 && res.scalar_type() == at::kBFloat16 && inj.scalar_type() == at::kBFloat16,
+      "hc_combine_apply_norm_cpu: bf16 only");
+  const int64_t M = res.size(0);
+  const int64_t hc = inj.size(1);
+  const int64_t hs = block.size(1);
+  TORCH_CHECK(
+      block.size(0) == M && inj.size(0) == M && res.size(1) == hc * hs && hs % 16 == 0 &&
+          norm_weight.numel() == hc * hs,
+      "hc_combine_apply_norm_cpu: shape mismatch");
+  const bool w_bf16 = norm_weight.scalar_type() == at::kBFloat16;
+  TORCH_CHECK(w_bf16 || norm_weight.scalar_type() == at::kFloat, "hc_combine_apply_norm_cpu: bad weight dtype");
+  auto out = at::empty_like(res);
+  auto normed = at::empty_like(res);
+  const auto* bp = block.data_ptr<at::BFloat16>();
+  const auto* rp = res.data_ptr<at::BFloat16>();
+  const auto* ip = inj.data_ptr<at::BFloat16>();
+  auto* op = out.data_ptr<at::BFloat16>();
+  auto* np = normed.data_ptr<at::BFloat16>();
+  const void* wv = norm_weight.data_ptr();
+  const float feps = static_cast<float>(eps);
+  at::parallel_for(0, M * hc, 1, [&](int64_t begin, int64_t end) {
+    for (int64_t i = begin; i < end; ++i) {
+      const int64_t r = i / hc;
+      const int64_t c = i % hc;
+      const __m512 g = _mm512_set1_ps(static_cast<float>(ip[i]));
+      const at::BFloat16* b = bp + r * hs;
+      const at::BFloat16* x = rp + i * hs;
+      at::BFloat16* y = op + i * hs;
+      __m512 acc = _mm512_setzero_ps();
+      for (int64_t j = 0; j < hs; j += 16) {
+        const __m512 t = round_bf16(_mm512_mul_ps(bf16_to_f32(b + j), g));
+        const __m512 v = round_bf16(_mm512_add_ps(bf16_to_f32(x + j), t));
+        acc = _mm512_fmadd_ps(v, v, acc);
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(y + j), f32_to_bf16(v));
+      }
+      const float inv_rms = 1.f / std::sqrt(_mm512_reduce_add_ps(acc) / static_cast<float>(hs) + feps);
+      const __m512 scale = _mm512_set1_ps(inv_rms);
+      const __m512 one = _mm512_set1_ps(1.f);
+      at::BFloat16* z = np + i * hs;
+      for (int64_t j = 0; j < hs; j += 16) {
+        const __m512 w = w_bf16 ? bf16_to_f32(static_cast<const at::BFloat16*>(wv) + c * hs + j)
+                                : _mm512_loadu_ps(static_cast<const float*>(wv) + c * hs + j);
+        const __m512 v = _mm512_mul_ps(_mm512_mul_ps(bf16_to_f32(y + j), scale), _mm512_add_ps(one, w));
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(z + j), f32_to_bf16(v));
+      }
+    }
+  });
+  return std::make_tuple(out, normed);
+}

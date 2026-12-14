@@ -455,6 +455,28 @@ class GatedResidual(nn.Module):
                 next_norm.weight,
                 next_norm.variance_epsilon,
             )
+        if (
+            self._cpu_packed
+            and next_norm is not None
+            and next_norm.group_size == self.hidden_size
+            and block_output.shape[0] > 0
+            and block_output.dtype == torch.bfloat16
+            and hyper_input.dtype == torch.bfloat16
+        ):
+            inject = torch.ops.sgl_kernel.hc_linear_cpu(
+                residuals[1],
+                self.block_inject_weight.weight,
+                self.hc_count,
+                _HC_ACT_TWO_SIGMOID,
+                1.0 / self.hc_count,
+            )
+            return torch.ops.sgl_kernel.hc_combine_apply_norm_cpu(
+                block_output.contiguous(),
+                hyper_input.contiguous(),
+                inject,
+                next_norm.weight,
+                next_norm.variance_epsilon,
+            )
         return self.combine(block_output, residuals), None
 
     def combine(

@@ -471,6 +471,8 @@ at::Tensor hc_pack_weight(const at::Tensor& w);
 at::Tensor hc_linear_cpu(const at::Tensor& x, const at::Tensor& wp, int64_t n, int64_t act, double scale);
 at::Tensor hc_mix_apply_cpu(const at::Tensor& w, const at::Tensor& x, int64_t hc);
 at::Tensor hc_combine_apply_cpu(const at::Tensor& block, const at::Tensor& res, const at::Tensor& inj);
+std::tuple<at::Tensor, at::Tensor> hc_combine_apply_norm_cpu(
+    const at::Tensor& block, const at::Tensor& res, const at::Tensor& inj, const at::Tensor& norm_weight, double eps);
 
 // fused MXFP8 embedding lookup
 at::Tensor mxfp8_embedding_cpu(
@@ -1054,6 +1056,10 @@ TORCH_LIBRARY_FRAGMENT(sgl_kernel, m) {
   m.impl("hc_mix_apply_cpu", torch::kCPU, &hc_mix_apply_cpu);
   m.def("hc_combine_apply_cpu(Tensor block, Tensor res, Tensor inj) -> Tensor");
   m.impl("hc_combine_apply_cpu", torch::kCPU, &hc_combine_apply_cpu);
+  m.def(
+      "hc_combine_apply_norm_cpu(Tensor block, Tensor res, Tensor inj, Tensor norm_weight, float eps) -> (Tensor, "
+      "Tensor)");
+  m.impl("hc_combine_apply_norm_cpu", torch::kCPU, &hc_combine_apply_norm_cpu);
 
   // fused MXFP8 embedding lookup
   m.def("mxfp8_embedding_cpu(Tensor ids, Tensor weight, Tensor scale, Tensor mask) -> Tensor");
