@@ -19,6 +19,7 @@ constexpr int64_t kBlockN = 32;
 constexpr int64_t kPackAlign = 16;
 constexpr int64_t kMaxGemvM = 8;
 constexpr int64_t kBlockM = 32;
+constexpr int64_t kMinBlockM = 16;
 constexpr int64_t kBlockMMax = 128;
 
 enum HcAct : int { kActNone = 0, kActSilu = 1, kActSigmoid = 2, kActTwoSigmoid = 3 };
@@ -173,9 +174,15 @@ void hc_brgemm_impl(
     int act,
     float scale) {
   // A larger row block re-reads the packed weight fewer times, which matters once K is large.
-  const int64_t BM = K >= 4096 ? kBlockMMax : kBlockM;
-  const int64_t MB = div_up(M, BM);
+  // These layers have few output columns, so a large row block leaves most threads idle; shrink it until
+  // every thread has a tile (down to one AMX tile of 16 rows).
   const int64_t NB = div_up(npad, kBlockN);
+  int64_t BM = K >= 4096 ? kBlockMMax : kBlockM;
+  const int64_t nth = at::get_num_threads();
+  while (BM > kMinBlockM && div_up(M, BM) * NB < nth) {
+    BM /= 2;
+  }
+  const int64_t MB = div_up(M, BM);
   parallel_2d(static_cast<int>(MB), static_cast<int>(NB), [&](int64_t mb0, int64_t mb1, int64_t nb0, int64_t nb1) {
     alignas(64) float Ctmp[kBlockMMax * kBlockN];
     loop_2d<at::BFloat16>(mb0, mb1, nb0, nb1, kBlockN * K, [&](int64_t mb, int64_t nb, int64_t) {
