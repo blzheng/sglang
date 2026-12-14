@@ -2492,6 +2492,130 @@ at::Tensor qsa_sparse_attention_cpu(
     });
   }
 
+  // Several requests in one batch (e.g. MTP verify: draft tokens of a request are adjacent rows with mostly the same
+  // slots): split rows into segments of consecutive rows with overlapping slot ranges, dequantize the union of each
+  // segment's slots once into a compact buffer and remap the slots (order preserving within a segment).
+  if (mxfp4 && packed && rows >= 2 && !std::getenv("QSA_NODEDUP")) {
+    AT_DISPATCH_INDEX_TYPES(index_dtype, "qsa_dedup_union", [&] {
+      index_t* sl = slots.data_ptr<index_t>();
+      const int64_t* lens = valid_lens.data_ptr<int64_t>();
+      std::vector<int64_t> rlo(rows), rhi(rows);
+      at::parallel_for(0, rows, 0, [&](int64_t begin, int64_t end) {
+        for (int64_t r = begin; r < end; ++r) {
+          int64_t a = std::numeric_limits<int64_t>::max(), b = -1;
+          for (int64_t j = 0; j < lens[r]; ++j) {
+            const int64_t s = sl[r * topk + j];
+            a = std::min(a, s);
+            b = std::max(b, s);
+          }
+          rlo[r] = a;
+          rhi[r] = b;
+        }
+      });
+      // segments: [seg_row[i], seg_row[i + 1]) covering slot range [seg_lo[i], seg_hi[i]]
+      std::vector<int64_t> seg_row, seg_lo, seg_hi;
+      int64_t total = 0;
+      for (int64_t r = 0; r < rows; ++r) {
+        total += lens[r];
+        if (lens[r] == 0) {
+          continue;
+        }
+        if (!seg_row.empty() && rlo[r] <= seg_hi.back() && rhi[r] >= seg_lo.back()) {
+          seg_lo.back() = std::min(seg_lo.back(), rlo[r]);
+          seg_hi.back() = std::max(seg_hi.back(), rhi[r]);
+        } else {
+          seg_row.push_back(r);
+          seg_lo.push_back(rlo[r]);
+          seg_hi.push_back(rhi[r]);
+        }
+      }
+      const int64_t nseg = seg_row.size();
+      if (nseg == 0 || nseg * 2 > rows) {
+        return;
+      }
+      // a segment ends where the next one starts; rows without slots in between are harmless
+      seg_row.push_back(rows);
+      std::vector<int64_t> map_off(nseg + 1, 0);
+      for (int64_t i = 0; i < nseg; ++i) {
+        map_off[i + 1] = map_off[i] + (seg_hi[i] - seg_lo[i] + 1);
+      }
+      std::vector<int32_t> remap(map_off[nseg]);
+      std::vector<int64_t> seg_cnt(nseg);
+      at::parallel_for(0, nseg, 1, [&](int64_t begin, int64_t end) {
+        for (int64_t i = begin; i < end; ++i) {
+          int32_t* m = remap.data() + map_off[i];
+          const int64_t range = seg_hi[i] - seg_lo[i] + 1;
+          std::fill(m, m + range, 0);
+          for (int64_t r = seg_row[i]; r < seg_row[i + 1]; ++r) {
+            for (int64_t j = 0; j < lens[r]; ++j) {
+              m[sl[r * topk + j] - seg_lo[i]] = 1;
+            }
+          }
+          int32_t c = 0;
+          for (int64_t k = 0; k < range; ++k) {
+            m[k] = m[k] ? c++ : -1;
+          }
+          seg_cnt[i] = c;
+        }
+      });
+      std::vector<int64_t> seg_base(nseg + 1, 0);
+      for (int64_t i = 0; i < nseg; ++i) {
+        seg_base[i + 1] = seg_base[i] + seg_cnt[i];
+      }
+      const int64_t U = seg_base[nseg];
+      // not enough sharing to pay for the extra bf16 KV traffic
+      if (U * 3 > total * 2) {
+        return;
+      }
+      // compact index -> source slot
+      std::vector<int64_t> src(U);
+      at::parallel_for(0, nseg, 1, [&](int64_t begin, int64_t end) {
+        for (int64_t i = begin; i < end; ++i) {
+          const int32_t* m = remap.data() + map_off[i];
+          const int64_t range = seg_hi[i] - seg_lo[i] + 1;
+          for (int64_t k = 0; k < range; ++k) {
+            if (m[k] >= 0) {
+              src[seg_base[i] + m[k]] = seg_lo[i] + k;
+            }
+          }
+        }
+      });
+      at::Tensor kc = at::empty({U, num_heads_kv, kMxfp4HeadDim}, query.options());
+      at::Tensor vc = at::empty({U, num_heads_kv, kMxfp4HeadDim}, query.options());
+      const uint8_t* kb = k_buffer.data_ptr<uint8_t>();
+      const uint8_t* vb = v_buffer.data_ptr<uint8_t>();
+      const int64_t k_sn = k_buffer.stride(0), k_sh = k_buffer.stride(1);
+      const int64_t v_sn = v_buffer.stride(0), v_sh = v_buffer.stride(1);
+      AT_DISPATCH_REDUCED_FLOATING_TYPES(query.scalar_type(), "qsa_dedup_union_dequant", [&] {
+        scalar_t* kd = kc.data_ptr<scalar_t>();
+        scalar_t* vd = vc.data_ptr<scalar_t>();
+        at::parallel_for(0, U, 0, [&](int64_t begin, int64_t end) {
+          for (int64_t u = begin; u < end; ++u) {
+            const int64_t s = src[u];
+            for (int64_t h = 0; h < num_heads_kv; ++h) {
+              qsa_dequant_mxfp4_row<scalar_t>(kb + s * k_sn + h * k_sh, kd + (u * num_heads_kv + h) * kMxfp4HeadDim);
+              qsa_dequant_mxfp4_row<scalar_t>(vb + s * v_sn + h * v_sh, vd + (u * num_heads_kv + h) * kMxfp4HeadDim);
+            }
+          }
+        });
+      });
+      at::parallel_for(0, nseg, 1, [&](int64_t begin, int64_t end) {
+        for (int64_t i = begin; i < end; ++i) {
+          const int32_t* m = remap.data() + map_off[i];
+          for (int64_t r = seg_row[i]; r < seg_row[i + 1]; ++r) {
+            for (int64_t j = 0; j < lens[r]; ++j) {
+              index_t& s = sl[r * topk + j];
+              s = static_cast<index_t>(seg_base[i] + m[s - seg_lo[i]]);
+            }
+          }
+        }
+      });
+      kbuf = kc;
+      vbuf = vc;
+      packed = false;
+    });
+  }
+
   // many rows over a compact dequantized KV range: group rows and run AMX flash attention with selection masks
   if (mxfp4 && !packed && qsa_sparse_attention_prefill_amx(output, query, kbuf, vbuf, slots, valid_lens, sm_scale)) {
     return output;
