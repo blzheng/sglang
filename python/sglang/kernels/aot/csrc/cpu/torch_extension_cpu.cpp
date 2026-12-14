@@ -266,6 +266,20 @@ void store_kv_mxfp4_cpu(at::Tensor& src, at::Tensor& loc, at::Tensor& cache);
 
 // FP4 round trip with per-16 e4m3 scales (compressed KV fake quant)
 at::Tensor kv_fp4_round_trip_cpu(const at::Tensor& x);
+
+// qwen4 PLE short conv (packed varlen prefill)
+at::Tensor qwen4_varlen_conv_cpu(
+    const at::Tensor& x,
+    const at::Tensor& weight,
+    at::Tensor& state,
+    const at::Tensor& state_indices,
+    const at::Tensor& query_start_loc,
+    const at::Tensor& req_indices,
+    const at::Tensor& token_offsets,
+    int64_t dilation,
+    const std::optional<at::Tensor>& track_indices,
+    const std::optional<at::Tensor>& track_offsets,
+    bool apply_silu);
 at::Tensor qsa_topk_cpu(at::Tensor& logits, at::Tensor& starts, at::Tensor& lengths, int64_t topk);
 at::Tensor qsa_logical_to_physical_cpu(
     at::Tensor& logical, at::Tensor& seq_ids, at::Tensor& seq_lens, at::Tensor& table);
@@ -942,6 +956,12 @@ TORCH_LIBRARY_FRAGMENT(sgl_kernel, m) {
   m.impl("store_kv_mxfp4_cpu", torch::kCPU, &store_kv_mxfp4_cpu);
   m.def("kv_fp4_round_trip_cpu(Tensor x) -> Tensor");
   m.impl("kv_fp4_round_trip_cpu", torch::kCPU, &kv_fp4_round_trip_cpu);
+
+  m.def(
+      "qwen4_varlen_conv_cpu(Tensor x, Tensor weight, Tensor(a!) state, Tensor state_indices, Tensor query_start_loc, "
+      "Tensor req_indices, Tensor token_offsets, int dilation, Tensor? track_indices, Tensor? track_offsets, "
+      "bool apply_silu) -> Tensor");
+  m.impl("qwen4_varlen_conv_cpu", torch::kCPU, &qwen4_varlen_conv_cpu);
   m.def("qsa_topk_cpu(Tensor logits, Tensor starts, Tensor lengths, int topk) -> Tensor");
   m.impl("qsa_topk_cpu", torch::kCPU, &qsa_topk_cpu);
   m.def("qsa_mqa_prefill_cpu(Tensor q, Tensor k, Tensor row_starts, Tensor row_ends, float divisor) -> Tensor");

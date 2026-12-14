@@ -1467,6 +1467,31 @@ class Qwen4ExpPLELayer(nn.Module):
             )
             return F.silu(conv_output)
 
+        if (
+            _is_cpu
+            and batch.mode in (ForwardMode.EXTEND, ForwardMode.MIXED)
+            and batch.query_start_loc is not None
+            and self.short_conv_state_len > 0
+            and x.ndim == 2
+            and x.dtype in (torch.bfloat16, torch.float16)
+            and not torch.compiler.is_compiling()
+        ):
+            track = _ple_track_targets(forward_batch, batch)
+            track_indices, track_offsets = track if track is not None else (None, None)
+            return torch.ops.sgl_kernel.qwen4_varlen_conv_cpu(
+                x.contiguous(),
+                self.conv1d.weight,
+                conv_state,
+                batch.state_indices,
+                batch.query_start_loc,
+                batch.req_indices,
+                batch.token_offsets,
+                self.short_conv_dilation,
+                track_indices,
+                track_offsets,
+                True,
+            )
+
         if batch.use_decode_fast_path:
             # With row_width=1 the padded/transpose path is x.unsqueeze(-1),
             # and each state boundary is a one-column shift; conv and SiLU stay native.
