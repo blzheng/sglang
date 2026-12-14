@@ -552,3 +552,23 @@ void tinygemm_kernel(
     bool store_out,
     bool use_brgemm,
     bool do_dequant = true);
+
+// int4 W4A8 GEMM over the full K of one [M, BLOCK_N] tile, accumulated into fp32 C.
+// B: the tile's Kc prepacked (weight + compensation) blocks; scales_b/qzeros_b: [K / group_size, BLOCK_N].
+// dqB_per_block: dqB holds the whole dequantized tile ([K, BLOCK_N]) instead of one reused block.
+void int4_w4a8_tile_gemm(
+    float* C,
+    const uint8_t* A,
+    const float* scales_a,
+    const uint8_t* B,
+    const float* scales_b,
+    const int8_t* qzeros_b,
+    int8_t* dqB,
+    int64_t M,
+    int64_t K,
+    int64_t group_size,
+    int64_t lda,
+    int64_t ldc,
+    bool use_brgemm,
+    bool do_dequant,
+    bool dqB_per_block);

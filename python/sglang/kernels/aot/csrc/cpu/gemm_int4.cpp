@@ -1,4 +1,6 @@
+#include <sys/syscall.h>
 #include <torch/all.h>
+#include <unistd.h>
 
 #include "gemm.h"
 #include "vec.h"
@@ -41,6 +43,21 @@ inline __m512i combine_m256i(m256i_pair pair) {
 template <int64_t N, int64_t ldb>
 void _dequant_weight_zp_only(const uint8_t* __restrict__ B, int8_t* dqB, const int8_t* __restrict__ qzeros, int64_t K) {
   // B layout: [K / 4, N / 2, 4] (2 int4 lanes per byte), dqB layout: [K / 4, N, 4]
+  if constexpr (N == 32 && ldb == 16) {
+    // One 64B row per k-quad: low nibbles hold cols [0,8) and [16,24), high nibbles [8,16) and [24,32).
+    const __m512i vzps0 = combine_m256i(load_zps_4vnni(qzeros));
+    const __m512i vzps1 = combine_m256i(load_zps_4vnni(qzeros + 16));
+    const __m512i low_mask = _mm512_set1_epi8(0x0f);
+#pragma GCC unroll 4
+    for (int k = 0; k < K; k += 4) {
+      __m512i packed = _mm512_loadu_si512(B + ldb * k);
+      __m512i lo = _mm512_and_si512(packed, low_mask);
+      __m512i hi = _mm512_and_si512(_mm512_srli_epi16(packed, 4), low_mask);
+      _mm512_storeu_si512(dqB + N * k, _mm512_sub_epi8(_mm512_shuffle_i64x2(lo, hi, 0x44), vzps0));
+      _mm512_storeu_si512(dqB + N * k + 64, _mm512_sub_epi8(_mm512_shuffle_i64x2(lo, hi, 0xEE), vzps1));
+    }
+    return;
+  }
 #pragma GCC unroll 2
   for (int n = 0; n < N; n += 16) {
     auto zps = load_zps_4vnni(&qzeros[n]);
@@ -147,6 +164,92 @@ void _dequant_gemm_accum_small_M(
 
 #define CALL_DEQUANT_GEMM_ACCUM_SMALL_M(M) \
   _dequant_gemm_accum_small_M<M, N, ldb>(C, A, scales_a, B, scales_b, qzeros_b, K, lda, ldc);
+
+// Full-K variant of _dequant_gemm_accum_small_M for one [M, N] tile: int32 dot products are
+// accumulated per quant group and folded into fp32 registers at group boundaries, so the tile is
+// produced by one call with a single epilogue and uses the prepacked per-block compensation.
+// B: [Kc, block_stride] blocks of the tile, scales_b/qzeros_b: [G, N]; C (fp32) is accumulated.
+template <int64_t M, int64_t N>
+void _int4_w4a8_small_M_fullk(
+    float* __restrict__ C,
+    const uint8_t* __restrict__ A,
+    const float* __restrict__ scales_a,
+    const uint8_t* __restrict__ B,
+    const float* __restrict__ scales_b,
+    const int8_t* __restrict__ qzeros_b,
+    int64_t Kc,
+    int64_t block_k,
+    int64_t block_per_group,
+    int64_t lda,
+    int64_t ldc) {
+  constexpr int COLS = N / 16;
+  constexpr int64_t ldb = N / 2;
+  const int64_t block_stride = N * (block_k / 2 + sizeof(int32_t));
+  const int64_t num_groups = Kc / block_per_group;
+  const __m512i va_zp = _mm512_set1_epi32(kActZp);
+
+  __m512 vacc[M * COLS];
+  __m512i vc[M * COLS];
+  __m512i vcomp[COLS];
+  __m512i vzps[COLS];
+  __m512i vb[COLS];
+  __m512i va;
+  Unroll<M * COLS>{}([&](auto i) { vacc[i] = _mm512_setzero_ps(); });
+
+  for (int64_t g = 0; g < num_groups; ++g) {
+    Unroll<COLS>{}([&](auto col) {
+      vzps[col] = combine_m256i(load_zps_4vnni(qzeros_b + g * N + col * 16));
+      vcomp[col] = _mm512_setzero_si512();
+    });
+    Unroll<M * COLS>{}([&](auto i) { vc[i] = _mm512_setzero_si512(); });
+
+    for (int64_t bi = 0; bi < block_per_group; ++bi) {
+      const int64_t kci = g * block_per_group + bi;
+      const uint8_t* __restrict__ Bk = B + kci * block_stride;
+      const uint8_t* __restrict__ Ak = A + kci * block_k;
+
+      auto compute = [&](auto i, int64_t k) {
+        constexpr int row = i / COLS;
+        constexpr int col = i % COLS;
+        if constexpr (col == 0) {
+          va = _mm512_set1_epi32(*reinterpret_cast<const int32_t*>(Ak + row * lda + k));
+        }
+        if constexpr (row == 0) {
+          const int64_t B_offset = k * ldb + col * 16 * 2;
+          vb[col] = _mm512_sub_epi8(combine_m256i(load_uint4_as_int8(Bk + B_offset)), vzps[col]);
+          if constexpr (col == 0) {
+            _mm_prefetch(reinterpret_cast<const char*>(Bk + B_offset + block_stride), _MM_HINT_T0);
+          }
+        }
+        vc[i] = _mm512_dpbusd_epi32(vc[i], va, vb[col]);
+      };
+
+      int64_t k = 0;
+      for (; k + 16 <= block_k; k += 16) {
+        Unroll<4>{}([&](auto u) { Unroll<M * COLS>{}(compute, k + 4 * u); });
+      }
+      for (; k < block_k; k += 4) {
+        Unroll<M * COLS>{}(compute, k);
+      }
+
+      const int32_t* comp = reinterpret_cast<const int32_t*>(Bk + block_k * N / 2);
+      Unroll<COLS>{}([&](auto col) { vcomp[col] = _mm512_add_epi32(vcomp[col], _mm512_loadu_si512(comp + col * 16)); });
+    }
+
+    Unroll<M * COLS>{}([&](auto i) {
+      constexpr int col = i % COLS;
+      __m512i v = _mm512_sub_epi32(vc[i], _mm512_mullo_epi32(vcomp[col], va_zp));
+      vacc[i] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(v), _mm512_loadu_ps(scales_b + g * N + col * 16), vacc[i]);
+    });
+  }
+
+  Unroll<M * COLS>{}([&](auto i) {
+    constexpr int row = i / COLS;
+    constexpr int col = i % COLS;
+    float* c = C + row * ldc + col * 16;
+    _mm512_storeu_ps(c, _mm512_fmadd_ps(vacc[i], _mm512_set1_ps(scales_a[row]), _mm512_loadu_ps(c)));
+  });
+}
 #endif
 
 template <int64_t N, int64_t ldb>
@@ -189,7 +292,7 @@ void _dequant_gemm_accum(
   if (do_dequant) {
     _dequant_weight_zp_only<N, ldb>(B, dqB, qzeros_b, K);
   }
-  int32_t C_i32[M * N];
+  alignas(64) int32_t C_i32[BLOCK_M * N];
   at::native::cpublas::brgemm(
       M, N, K, lda, N /*ldb*/, N /*ldc*/, false /* add_C */, const_cast<uint8_t*>(A), dqB, C_i32, true /* is_vnni */);
   _mm_prefetch(B + N * K / 2, _MM_HINT_T0);
@@ -199,6 +302,121 @@ void _dequant_gemm_accum(
   TORCH_CHECK(false, "tinygemm_kernel: scalar path not implemented!");
 #endif
 }
+
+#if defined(CPU_CAPABILITY_AVX512) && defined(__AMX_TILE__) && defined(__AMX_INT8__)
+#define SGL_INT4_AMX 1
+struct alignas(64) AmxTileCfg {
+  uint8_t palette_id;
+  uint8_t start_row;
+  uint8_t reserved[14];
+  uint16_t colsb[16];
+  uint8_t rows[16];
+};
+
+inline bool amx_tiledata_permitted() {
+  // ARCH_REQ_XCOMP_PERM(0x1023) for XFEATURE_XTILEDATA(18); oneDNN normally does this, but be explicit.
+  static const bool ok = syscall(SYS_arch_prctl, 0x1023, 18) == 0;
+  return ok;
+}
+
+// C[M, 32] (fp32, accumulated) += sum_g As[m] * Bs_g[n] * (A_g[m] . dqB_g[n] - 128 * comp_g[n]).
+// One tile config and per-group int32 tile accumulation replace one oneDNN brgemm call per K block.
+// Tiles: 0-3 C (m0n0, m0n1, m1n0, m1n1), 4-5 A (m0, m1), 6-7 B (n0, n1). M in [1, 32].
+// The caller must call cpublas::brgemm_release() before the next oneDNN brgemm in this thread.
+void _int4_w4a8_amx(
+    float* __restrict__ C,
+    const uint8_t* __restrict__ A,
+    const float* __restrict__ scales_a,
+    const uint8_t* __restrict__ B,
+    const float* __restrict__ scales_b,
+    const int8_t* __restrict__ qzeros_b,
+    int8_t* __restrict__ dqB,
+    int64_t M,
+    int64_t Kc,
+    int64_t block_k,
+    int64_t block_per_group,
+    int64_t lda,
+    int64_t ldc,
+    bool do_dequant,
+    bool dqB_per_block) {
+  constexpr int64_t N = BLOCK_N;
+  static_assert(N == 32, "_int4_w4a8_amx expects BLOCK_N == 32");
+  const int64_t block_stride = N * (block_k / 2 + sizeof(int32_t));
+  const int64_t kk = std::min<int64_t>(block_k, 64);
+  const int m0 = static_cast<int>(std::min<int64_t>(M, 16));
+  const int m1 = static_cast<int>(M - m0);
+
+  AmxTileCfg cfg = {};
+  cfg.palette_id = 1;
+  // Unused tiles (m1 == 0) must have both rows and colsb zero, otherwise ldtilecfg faults.
+  for (int t = 0; t < 4; ++t) {
+    cfg.rows[t] = t < 2 ? m0 : m1;
+    cfg.colsb[t] = cfg.rows[t] ? 64 : 0;
+  }
+  cfg.rows[4] = m0;
+  cfg.colsb[4] = kk;
+  cfg.rows[5] = m1;
+  cfg.colsb[5] = m1 ? kk : 0;
+  cfg.rows[6] = cfg.rows[7] = kk / 4;
+  cfg.colsb[6] = cfg.colsb[7] = 64;
+  _tile_loadconfig(&cfg);
+
+  alignas(64) int32_t Ci[BLOCK_M * N];
+  const __m512i vzero = _mm512_setzero_si512();
+  const __m512i va_zp = _mm512_set1_epi32(kActZp);
+  const int64_t G = Kc / block_per_group;
+  for (int64_t g = 0; g < G; ++g) {
+    _tile_zero(0);
+    _tile_zero(1);
+    if (m1 > 0) {
+      _tile_zero(2);
+      _tile_zero(3);
+    }
+    __m512i vcomp0 = vzero, vcomp1 = vzero;
+    for (int64_t kb = 0; kb < block_per_group; ++kb) {
+      const int64_t kci = g * block_per_group + kb;
+      const uint8_t* Bk = B + kci * block_stride;
+      int8_t* dqBk = dqB_per_block ? dqB + kci * block_k * N : dqB;
+      if (do_dequant || !dqB_per_block) {
+        _dequant_weight_zp_only<N, N / 2>(Bk, dqBk, qzeros_b + g * N, block_k);
+      }
+      const int32_t* comp = reinterpret_cast<const int32_t*>(Bk + block_k * N / 2);
+      vcomp0 = _mm512_add_epi32(vcomp0, _mm512_loadu_si512(comp));
+      vcomp1 = _mm512_add_epi32(vcomp1, _mm512_loadu_si512(comp + 16));
+      const uint8_t* Ak = A + kci * block_k;
+      for (int64_t k = 0; k < block_k; k += kk) {
+        _tile_loadd(6, dqBk + k * N, N * 4);
+        _tile_loadd(7, dqBk + k * N + 64, N * 4);
+        _tile_loadd(4, Ak + k, lda);
+        _tile_dpbusd(0, 4, 6);
+        _tile_dpbusd(1, 4, 7);
+        if (m1 > 0) {
+          _tile_loadd(5, Ak + 16 * lda + k, lda);
+          _tile_dpbusd(2, 5, 6);
+          _tile_dpbusd(3, 5, 7);
+        }
+      }
+    }
+    _tile_stored(0, Ci, N * 4);
+    _tile_stored(1, Ci + 16, N * 4);
+    if (m1 > 0) {
+      _tile_stored(2, Ci + 16 * N, N * 4);
+      _tile_stored(3, Ci + 16 * N + 16, N * 4);
+    }
+    const __m512i vc0 = _mm512_mullo_epi32(vcomp0, va_zp);
+    const __m512i vc1 = _mm512_mullo_epi32(vcomp1, va_zp);
+    const __m512 vs0 = _mm512_loadu_ps(scales_b + g * N);
+    const __m512 vs1 = _mm512_loadu_ps(scales_b + g * N + 16);
+    for (int64_t m = 0; m < M; ++m) {
+      const __m512 va = _mm512_set1_ps(scales_a[m]);
+      __m512 x0 = _mm512_mul_ps(_mm512_cvtepi32_ps(_mm512_sub_epi32(_mm512_load_si512(Ci + m * N), vc0)), vs0);
+      __m512 x1 = _mm512_mul_ps(_mm512_cvtepi32_ps(_mm512_sub_epi32(_mm512_load_si512(Ci + m * N + 16), vc1)), vs1);
+      _mm512_storeu_ps(C + m * ldc, _mm512_fmadd_ps(x0, va, _mm512_loadu_ps(C + m * ldc)));
+      _mm512_storeu_ps(C + m * ldc + 16, _mm512_fmadd_ps(x1, va, _mm512_loadu_ps(C + m * ldc + 16)));
+    }
+  }
+}
+#endif
 
 template <int64_t N>
 inline void copy_bias(const float* bias_ptr, float* y_buf, int64_t m) {
@@ -238,7 +456,6 @@ void _da8w4_linear_impl(
   const int64_t group_size = div_up(K, num_groups);
   const int64_t _block_k = get_4bit_block_k_size(group_size);
   const int64_t Kc = K / _block_k;
-  const int64_t block_per_group = group_size / _block_k;
   const int64_t block_stride = BLOCK_N * (_block_k / 2 + sizeof(int32_t));
   const bool cache_dqB = use_brgemm && (MB > 1);
   const int64_t cache_blocks_nb = get_cache_blocks<int8_t>(BLOCK_N * K);
@@ -255,26 +472,22 @@ void _da8w4_linear_impl(
       copy_bias<BLOCK_N>(bias ? bias + nb * BLOCK_N : nullptr, C_tmp, m_size);
       const bool do_dequant = !cache_dqB || (mb == mb0);
       int8_t* dqB_nb = cache_dqB ? (dqB_thread + nb_offset * BLOCK_N * K) : dqB_thread;
-      for (int kci = 0; kci < Kc; ++kci) {
-        const uint8_t* B_ptr = weight + (nb * Kc + kci) * block_stride;
-        const int32_t* compensation_ptr = reinterpret_cast<const int32_t*>(B_ptr + _block_k * BLOCK_N / 2);
-        int8_t* dqB_tmp = cache_dqB ? (dqB_nb + kci * _block_k * BLOCK_N) : dqB_nb;
-        _dequant_gemm_accum<BLOCK_N, BLOCK_N / 2>(
-            /*C*/ C_tmp,
-            /*A*/ input + m_start * K + kci * _block_k,
-            /*scales_a*/ input_scales + m_start,
-            /*B*/ B_ptr,
-            /*scales_b*/ weight_scales + nb * BLOCK_N * num_groups + kci / block_per_group * BLOCK_N,
-            /*qzeros_b*/ weight_qzeros + nb * BLOCK_N * num_groups + kci / block_per_group * BLOCK_N,
-            /*Bcomp*/ compensation_ptr,
-            /*dqB_tmp*/ dqB_tmp,
-            /*M*/ m_size,
-            /*K*/ _block_k,
-            /*lda*/ K,
-            /*ldc*/ BLOCK_N,
-            /*use_brgemm*/ use_brgemm,
-            /*do_dequant*/ do_dequant);
-      }
+      int4_w4a8_tile_gemm(
+          C_tmp,
+          input + m_start * K,
+          input_scales + m_start,
+          weight + nb * Kc * block_stride,
+          weight_scales + nb * BLOCK_N * num_groups,
+          weight_qzeros + nb * BLOCK_N * num_groups,
+          dqB_nb,
+          m_size,
+          K,
+          group_size,
+          K,
+          BLOCK_N,
+          use_brgemm,
+          do_dequant,
+          cache_dqB);
       for (int64_t m = 0; m < m_size; ++m) {
         copy_stub<out_dtype>(output + (m_start + m) * N + nb * BLOCK_N, C_tmp + m * BLOCK_N, BLOCK_N);
       }
@@ -344,8 +557,8 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> convert_int4_weight_packed_with_c
       auto in_ptr = weight_ptr + i * _block_k * block_n;
       auto out_ptr = blocked_weight_ptr + i * block_n * (_block_k / 2 + sizeof(int32_t));
       int32_t* comp_in_prt = compensation_ptr + i * block_n;
-      int32_t* comp_out_prt = (int32_t*)(void*)(blocked_weight_ptr + i * block_n * (_block_k / 2 + sizeof(int32_t)) +
-                                                _block_k * block_n / 2);
+      int32_t* comp_out_prt =
+          (int32_t*)(void*)(blocked_weight_ptr + i * block_n * (_block_k / 2 + sizeof(int32_t)) + _block_k * block_n / 2);
       // Reorder weight block to VNNI4 and pack two lanes along N
       // N=16 viewed as two lanes: a0, ...a7, b0, ...b7
       // pack two lanes: [a0, b0], ..., [a7, b7]
@@ -569,6 +782,86 @@ void tinygemm_kernel(
 
 INSTANTIATE_TINYGEMM_TEMPLATE(at::BFloat16);
 INSTANTIATE_TINYGEMM_TEMPLATE(at::Half);
+
+void int4_w4a8_tile_gemm(
+    float* C,
+    const uint8_t* A,
+    const float* scales_a,
+    const uint8_t* B,
+    const float* scales_b,
+    const int8_t* qzeros_b,
+    int8_t* dqB,
+    int64_t M,
+    int64_t K,
+    int64_t group_size,
+    int64_t lda,
+    int64_t ldc,
+    bool use_brgemm,
+    bool do_dequant,
+    bool dqB_per_block) {
+  const int64_t block_k = get_4bit_block_k_size(group_size);
+  const int64_t block_per_group = group_size / block_k;
+  const int64_t Kc = K / block_k;
+#if defined(CPU_CAPABILITY_AVX512)
+  if (!use_brgemm) {
+    switch (M) {
+#define CALL_INT4_SMALL_M_FULLK(MS)                                                     \
+  case MS:                                                                              \
+    _int4_w4a8_small_M_fullk<MS, BLOCK_N>(                                              \
+        C, A, scales_a, B, scales_b, qzeros_b, Kc, block_k, block_per_group, lda, ldc); \
+    return;
+      CALL_INT4_SMALL_M_FULLK(1)
+      CALL_INT4_SMALL_M_FULLK(2)
+      CALL_INT4_SMALL_M_FULLK(3)
+      CALL_INT4_SMALL_M_FULLK(4)
+#undef CALL_INT4_SMALL_M_FULLK
+      default:
+        TORCH_CHECK(false, "int4_w4a8_tile_gemm: unexpected M for AVX path!");
+    }
+  }
+#endif
+#if defined(SGL_INT4_AMX)
+  if (block_k % 4 == 0 && (block_k <= 64 || block_k % 64 == 0) && amx_tiledata_permitted()) {
+    _int4_w4a8_amx(
+        C,
+        A,
+        scales_a,
+        B,
+        scales_b,
+        qzeros_b,
+        dqB,
+        M,
+        Kc,
+        block_k,
+        block_per_group,
+        lda,
+        ldc,
+        do_dequant,
+        dqB_per_block);
+    return;
+  }
+#endif
+  const int64_t block_stride = BLOCK_N * (block_k / 2 + sizeof(int32_t));
+  for (int64_t kci = 0; kci < Kc; ++kci) {
+    const uint8_t* Bk = B + kci * block_stride;
+    const int64_t g_off = (kci / block_per_group) * BLOCK_N;
+    _dequant_gemm_accum<BLOCK_N, BLOCK_N / 2>(
+        C,
+        A + kci * block_k,
+        scales_a,
+        Bk,
+        scales_b + g_off,
+        qzeros_b + g_off,
+        reinterpret_cast<const int32_t*>(Bk + block_k * BLOCK_N / 2),
+        dqB_per_block ? dqB + kci * block_k * BLOCK_N : dqB,
+        M,
+        block_k,
+        lda,
+        ldc,
+        use_brgemm,
+        do_dequant);
+  }
+}
 
 // int4 gemm dispatch api register
 at::Tensor int4_scaled_mm_cpu(

@@ -46,7 +46,6 @@ void fused_experts_int4_w4a8_kernel_impl(
   const int64_t MB = div_up(num_tokens_post_pad, BLOCK_M);
   const int64_t NB = N / BLOCK_N;
 
-  int64_t block_per_group = group_size / _block_k;
   int64_t Kc = K / _block_k;
   int64_t num_groups = K / group_size;
 
@@ -92,50 +91,42 @@ void fused_experts_int4_w4a8_kernel_impl(
       }
       fill_stub(C0, 0.f, m_size * BLOCK_N);
       fill_stub(C1, 0.f, m_size * BLOCK_N);
-      for (int kci = 0; kci < Kc; ++kci) {
-        const uint8_t* A_k = A + kci * _block_k;
-        const int64_t g_off = (kci / block_per_group) * BLOCK_N;
-        const uint8_t* B0_k = B + (nb * Kc + kci) * block_stride;
-        const uint8_t* B1_k = B + (nb1 * Kc + kci) * block_stride;
-        int32_t* comp0 = reinterpret_cast<int32_t*>(const_cast<uint8_t*>(B0_k + _block_k * BLOCK_N / 2));
-        int32_t* comp1 = reinterpret_cast<int32_t*>(const_cast<uint8_t*>(B1_k + _block_k * BLOCK_N / 2));
-        tinygemm_kernel<scalar_t>(
-            nullptr,
-            C0,
-            A_k,
-            As,
-            B0_k,
-            Bs + nb * BLOCK_N * num_groups + g_off,
-            Bz + nb * BLOCK_N * num_groups + g_off,
-            comp0,
-            dqB_tmp1 + kci * _block_k * BLOCK_N,
-            m_size,
-            _block_k,
-            K,
-            BLOCK_N,
-            BLOCK_N,
-            false,
-            use_brgemm,
-            do_dequant);
-        tinygemm_kernel<scalar_t>(
-            nullptr,
-            C1,
-            A_k,
-            As,
-            B1_k,
-            Bs + nb1 * BLOCK_N * num_groups + g_off,
-            Bz + nb1 * BLOCK_N * num_groups + g_off,
-            comp1,
-            dqB_tmp2 + kci * _block_k * BLOCK_N,
-            m_size,
-            _block_k,
-            K,
-            BLOCK_N,
-            BLOCK_N,
-            false,
-            use_brgemm,
-            do_dequant);
-      }
+      const float* Bs0 = Bs + nb * BLOCK_N * num_groups;
+      const float* Bs1 = Bs + nb1 * BLOCK_N * num_groups;
+      const int8_t* Bz0 = Bz + nb * BLOCK_N * num_groups;
+      const int8_t* Bz1 = Bz + nb1 * BLOCK_N * num_groups;
+      int4_w4a8_tile_gemm(
+          C0,
+          A,
+          As,
+          B + nb * Kc * block_stride,
+          Bs0,
+          Bz0,
+          dqB_tmp1,
+          m_size,
+          K,
+          group_size,
+          K,
+          BLOCK_N,
+          use_brgemm,
+          do_dequant,
+          true);
+      int4_w4a8_tile_gemm(
+          C1,
+          A,
+          As,
+          B + nb1 * Kc * block_stride,
+          Bs1,
+          Bz1,
+          dqB_tmp2,
+          m_size,
+          K,
+          group_size,
+          K,
+          BLOCK_N,
+          use_brgemm,
+          do_dequant,
+          true);
 
       apply_moe_activation_tile(ic1 + offsets[mb] * N, C0, C1, m_size, N, nb, BLOCK_N, activation);
     });
@@ -188,29 +179,22 @@ void fused_experts_int4_w4a8_kernel_impl(
       const uint8_t* __restrict__ A = Aq_tmp + offsets[mb] * IC;
       const float* __restrict__ As = As_tmp + offsets[mb];
       fill_stub(C2, 0.f, m_size * BLOCK_N);
-      for (int kci = 0; kci < Kc; ++kci) {
-        int32_t* compensation_ptr =
-            (int32_t*)(void*)(B + (nb * Kc + kci) * (BLOCK_N * (_block_k / 2 + sizeof(int32_t))) +
-                              _block_k * BLOCK_N / 2) /*Bcomp*/;
-        tinygemm_kernel<scalar_t>(
-            nullptr, /*store_out is false*/
-            C2,
-            A + kci * _block_k,
-            As,
-            B + (nb * Kc + kci) * (BLOCK_N * (_block_k / 2 + sizeof(int32_t))),
-            Bs + nb * BLOCK_N * num_groups + kci / block_per_group * BLOCK_N /*scales_b*/,
-            Bz + nb * BLOCK_N * num_groups + kci / block_per_group * BLOCK_N /*zeros_b*/,
-            compensation_ptr,
-            dqB_tmp1 + kci * _block_k * BLOCK_N,
-            m_size,
-            _block_k,
-            IC,
-            BLOCK_N,
-            BLOCK_N,
-            false,
-            use_brgemm,
-            do_dequant);
-      }
+      int4_w4a8_tile_gemm(
+          C2,
+          A,
+          As,
+          B + nb * Kc * block_stride,
+          Bs + nb * BLOCK_N * num_groups,
+          Bz + nb * BLOCK_N * num_groups,
+          dqB_tmp1,
+          m_size,
+          IC,
+          group_size,
+          IC,
+          BLOCK_N,
+          use_brgemm,
+          do_dequant,
+          true);
 
       // 2.b copy from C to ic2 in original order
       //   and also mul topk_weights in float32
