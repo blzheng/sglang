@@ -21,6 +21,10 @@ inline float block_scale(float amax) {
 
 // e2m1 grid (step 0.5 below 2, 1 below 4, 2 above) with ties to even
 inline float round_fp4(float v) {
+  // the reference multiplies by sign(v), so a zero (of either sign) maps to +0
+  if (v == 0.f) {
+    return 0.f;
+  }
   const float m = std::fabs(v);
   const float step = m < 2.f ? 0.5f : (m < 4.f ? 1.f : 2.f);
   return std::copysign(std::nearbyint(m / step) * step, v);
@@ -56,7 +60,8 @@ inline void round_trip_block_bf16(const at::BFloat16* __restrict__ src, at::BFlo
   // step is a power of two: m / step and the product back are exact
   const __m512 q = _mm512_mul_ps(
       _mm512_roundscale_ps(_mm512_div_ps(m, step), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC), step);
-  const __m512 sign = _mm512_and_ps(s, _mm512_castsi512_ps(_mm512_set1_epi32(0x80000000)));
+  const __m512 sign = _mm512_maskz_and_ps(
+      _mm512_cmp_ps_mask(s, _mm512_setzero_ps(), _CMP_NEQ_UQ), s, _mm512_castsi512_ps(_mm512_set1_epi32(0x80000000)));
   const __m512 out = _mm512_mul_ps(_mm512_or_ps(q, sign), _mm512_set1_ps(scale));
   _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst), (__m256i)_mm512_cvtneps_pbh(out));
 }

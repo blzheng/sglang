@@ -348,7 +348,9 @@ class TestKVFP4RoundTrip(CustomTestCase):
             out = torch.ops.sgl_kernel.kv_fp4_round_trip_cpu(xd)
             ref = fake_quant_compressed_kv(xd)
             self.assertEqual(out.dtype, dtype)
-            self.assertTrue(torch.equal(out, ref), dtype)
+            # Compare bits so that -0 vs +0 also counts as a mismatch.
+            bits = torch.int32 if dtype == torch.float32 else torch.int16
+            self.assertTrue(torch.equal(out.view(bits), ref.view(bits)), dtype)
 
 
 if __name__ == "__main__":
