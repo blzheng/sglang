@@ -1858,6 +1858,9 @@ def _fused_kv_fp4_supported(x: torch.Tensor, head_dim: int) -> bool:
 
 
 def _kv_fp4_round_trip(x: torch.Tensor, head_dim: int) -> torch.Tensor:
+    if x.device.type == "cpu" and not torch.compiler.is_compiling():
+        # One fused pass instead of the eager op chain (compiled graphs fuse it already).
+        return torch.ops.sgl_kernel.kv_fp4_round_trip_cpu(x)
     if not _fused_kv_fp4_supported(x, head_dim):
         return fake_quant_compressed_kv(x)
     from sglang.kernels.ops.attention.dsv4.fp4_rope_fake_quant import (

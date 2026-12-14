@@ -316,5 +316,25 @@ class TestCompileFakeOps(CustomTestCase):
             self.assertEqual(real.dtype, fake.dtype)
 
 
+class TestKVFP4RoundTrip(CustomTestCase):
+    def test_matches_torch_fake_quant_bitwise(self):
+        from sglang.kernels.ops.quantization.fp4_fake_quant import (
+            fake_quant_compressed_kv,
+        )
+
+        torch.manual_seed(0)
+        x = torch.randn(37, 512) * torch.logspace(-6, 3, 37).unsqueeze(1)
+        x[3] = 0.0
+        x[5, :16] = 1e-12
+        x[6, 16:32] = 5000.0
+        x[7, ::5] = -0.0
+        for dtype in (torch.bfloat16, torch.float16, torch.float32):
+            xd = x.to(dtype)
+            out = torch.ops.sgl_kernel.kv_fp4_round_trip_cpu(xd)
+            ref = fake_quant_compressed_kv(xd)
+            self.assertEqual(out.dtype, dtype)
+            self.assertTrue(torch.equal(out, ref), dtype)
+
+
 if __name__ == "__main__":
     unittest.main()
