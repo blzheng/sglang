@@ -469,6 +469,8 @@ at::Tensor fused_linear_sigmoid_mul(
 // hyper-connection small-M linear with fused epilogue
 at::Tensor hc_pack_weight(const at::Tensor& w);
 at::Tensor hc_linear_cpu(const at::Tensor& x, const at::Tensor& wp, int64_t n, int64_t act, double scale);
+at::Tensor hc_pack_weight_mix(const at::Tensor& w, int64_t hc);
+at::Tensor hc_linear_mix_cpu(const at::Tensor& x, const at::Tensor& wp, const at::Tensor& xn, int64_t hc, double scale);
 at::Tensor hc_mix_apply_cpu(const at::Tensor& w, const at::Tensor& x, int64_t hc);
 at::Tensor hc_combine_apply_cpu(const at::Tensor& block, const at::Tensor& res, const at::Tensor& inj);
 std::tuple<at::Tensor, at::Tensor> hc_combine_apply_norm_cpu(
@@ -1052,6 +1054,10 @@ TORCH_LIBRARY_FRAGMENT(sgl_kernel, m) {
   m.impl("hc_pack_weight", torch::kCPU, &hc_pack_weight);
   m.def("hc_linear_cpu(Tensor x, Tensor wp, int n, int act, float scale) -> Tensor");
   m.impl("hc_linear_cpu", torch::kCPU, &hc_linear_cpu);
+  m.def("hc_pack_weight_mix(Tensor w, int hc) -> Tensor");
+  m.impl("hc_pack_weight_mix", torch::kCPU, &hc_pack_weight_mix);
+  m.def("hc_linear_mix_cpu(Tensor x, Tensor wp, Tensor xn, int hc, float scale) -> Tensor");
+  m.impl("hc_linear_mix_cpu", torch::kCPU, &hc_linear_mix_cpu);
   m.def("hc_mix_apply_cpu(Tensor w, Tensor x, int hc) -> Tensor");
   m.impl("hc_mix_apply_cpu", torch::kCPU, &hc_mix_apply_cpu);
   m.def("hc_combine_apply_cpu(Tensor block, Tensor res, Tensor inj) -> Tensor");

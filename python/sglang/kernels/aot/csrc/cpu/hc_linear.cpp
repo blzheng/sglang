@@ -200,6 +200,143 @@ void hc_brgemm_impl(
   });
 }
 
+
+// Mix epilogue for one 32-column j block of one row: out[j] = mean_c(bf16(sigmoid(scale * acc[c][j])) * xn[c][j]).
+// acc holds hc consecutive 32-float rows (stride acc_stride); xn points at x_normed[row, j0] (branch stride hs).
+inline void mix_epilogue_store(
+    const float* __restrict__ acc,
+    int64_t acc_stride,
+    const at::BFloat16* __restrict__ xn,
+    int64_t hs,
+    int64_t hc,
+    float scale,
+    at::BFloat16* __restrict__ dst) {
+  const __m512 vscale = _mm512_set1_ps(scale);
+  const __m512 one = _mm512_set1_ps(1.f);
+  const __m512 inv = _mm512_set1_ps(1.f / static_cast<float>(hc));
+  for (int64_t j = 0; j < kBlockN; j += 16) {
+    __m512 sum = _mm512_setzero_ps();
+    for (int64_t c = 0; c < hc; ++c) {
+      const __m512 v = _mm512_mul_ps(_mm512_loadu_ps(acc + c * acc_stride + j), vscale);
+      // Same fp32 sigmoid + single bf16 rounding as epilogue_store(kActSigmoid).
+      at::vec::Vectorized<float> e = at::vec::Vectorized<float>(_mm512_sub_ps(_mm512_setzero_ps(), v)).exp();
+      __m512 g = _mm512_div_ps(one, _mm512_add_ps(one, __m512(e)));
+      g = _mm512_castsi512_ps(_mm512_slli_epi32(
+          _mm512_cvtepu16_epi32(reinterpret_cast<__m256i>(_mm512_cvtneps_pbh(g))), 16));
+      const __m512 x = _mm512_castsi512_ps(_mm512_slli_epi32(
+          _mm512_cvtepu16_epi32(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(xn + c * hs + j))), 16));
+      sum = _mm512_fmadd_ps(g, x, sum);
+    }
+    _mm256_storeu_si256(
+        reinterpret_cast<__m256i*>(dst + j), reinterpret_cast<__m256i>(_mm512_cvtneps_pbh(_mm512_mul_ps(sum, inv))));
+  }
+}
+
+constexpr int64_t kMaxMixHc = 8;
+
+// Small-M mix path. The packed weight holds JB = hs / 32 groups of hc blocks (see hc_pack_weight_mix).
+template <int M>
+void hc_mix_gemv_impl(
+    at::BFloat16* out,
+    const at::BFloat16* x,
+    const at::BFloat16* xn,
+    const at::BFloat16* wp,
+    float* part,
+    int64_t hs,
+    int64_t hc,
+    int64_t K,
+    int64_t KS,
+    float scale) {
+  const int64_t JB = hs / kBlockN;
+  const int64_t units = K / TILE_K;
+  const int64_t tasks = JB * KS;
+#pragma omp parallel
+  {
+    const int64_t nth = omp_get_num_threads();
+    const int64_t ith = omp_get_thread_num();
+    int64_t t0, t1;
+    balance211(tasks, nth, ith, t0, t1);
+    alignas(64) float acc[kMaxMixHc * M * kBlockN];
+    for (int64_t t = t0; t < t1; ++t) {
+      const int64_t jb = t / KS;
+      const int64_t ks = t % KS;
+      const int64_t kp_begin = (units * ks / KS) * (TILE_K / 2);
+      const int64_t kp_end = (units * (ks + 1) / KS) * (TILE_K / 2);
+      for (int64_t c = 0; c < hc; ++c) {
+        gemv_block<M, 2>(x, wp + (jb * hc + c) * kBlockN * K, K, kp_begin, kp_end, acc + c * M * kBlockN);
+      }
+      if (KS == 1) {
+        for (int m = 0; m < M; ++m) {
+          mix_epilogue_store(
+              acc + m * kBlockN, M * kBlockN, xn + m * hc * hs + jb * kBlockN, hs, hc, scale,
+              out + m * hs + jb * kBlockN);
+        }
+      } else {
+        std::copy(acc, acc + hc * M * kBlockN, part + t * hc * M * kBlockN);
+      }
+    }
+    if (KS > 1) {
+#pragma omp barrier
+      int64_t b0, b1;
+      balance211(JB, nth, ith, b0, b1);
+      for (int64_t jb = b0; jb < b1; ++jb) {
+        std::fill(acc, acc + hc * M * kBlockN, 0.f);
+        for (int64_t ks = 0; ks < KS; ++ks) {
+          const float* p = part + (jb * KS + ks) * hc * M * kBlockN;
+          for (int64_t e = 0; e < hc * M * kBlockN; ++e) {
+            acc[e] += p[e];
+          }
+        }
+        for (int m = 0; m < M; ++m) {
+          mix_epilogue_store(
+              acc + m * kBlockN, M * kBlockN, xn + m * hc * hs + jb * kBlockN, hs, hc, scale,
+              out + m * hs + jb * kBlockN);
+        }
+      }
+    }
+  }
+}
+
+// Large-M mix path: AMX brgemm over [M blocks, j blocks], all hc branches of a j block in one task.
+void hc_mix_brgemm_impl(
+    at::BFloat16* out,
+    const at::BFloat16* x,
+    const at::BFloat16* xn,
+    const at::BFloat16* wp,
+    int64_t M,
+    int64_t hs,
+    int64_t hc,
+    int64_t K,
+    float scale) {
+  const int64_t JB = hs / kBlockN;
+  int64_t BM = kBlockM;
+  const int64_t nth = at::get_num_threads();
+  while (BM > kMinBlockM && div_up(M, BM) * JB < nth) {
+    BM /= 2;
+  }
+  const int64_t MB = div_up(M, BM);
+  parallel_2d(static_cast<int>(MB), static_cast<int>(JB), [&](int64_t mb0, int64_t mb1, int64_t jb0, int64_t jb1) {
+    alignas(64) float Ctmp[kMaxMixHc * kBlockM * kBlockN];
+    for (int64_t mb = mb0; mb < mb1; ++mb) {
+      for (int64_t jb = jb0; jb < jb1; ++jb) {
+        const int64_t m0 = mb * BM;
+        const int64_t msize = std::min(M - m0, BM);
+        for (int64_t c = 0; c < hc; ++c) {
+          at::native::cpublas::brgemm(
+              msize, kBlockN, K, K, kBlockN, kBlockN, /* add_C */ false, x + m0 * K,
+              wp + (jb * hc + c) * kBlockN * K, Ctmp + c * BM * kBlockN);
+        }
+        for (int64_t m = 0; m < msize; ++m) {
+          mix_epilogue_store(
+              Ctmp + m * kBlockN, BM * kBlockN, xn + (m0 + m) * hc * hs + jb * kBlockN, hs, hc, scale,
+              out + (m0 + m) * hs + jb * kBlockN);
+        }
+      }
+    }
+    at::native::cpublas::brgemm_release();
+  });
+}
+
 }  // namespace
 
 /**
@@ -308,6 +445,87 @@ at::Tensor hc_linear_cpu(const at::Tensor& x, const at::Tensor& wp, int64_t n, i
     default:
       hc_gemv_impl<8>(o, xp, w, pp, n, npad, K, KS, a, sc);
       break;
+  }
+  return out;
+}
+
+/**
+ * Packs the HC mix up-projection weight [hc * hs, K] for hc_linear_mix_cpu: rows are reordered to
+ * [hs / 32][hc][32] so the hc branches of each 32-wide output block are adjacent, then packed like
+ * hc_pack_weight.
+ */
+at::Tensor hc_pack_weight_mix(const at::Tensor& w, int64_t hc) {
+  CHECK_DIM(2, w);
+  const int64_t N = w.size(0);
+  const int64_t hs = N / hc;
+  TORCH_CHECK(hc >= 1 && hc <= kMaxMixHc && hs * hc == N && hs % kBlockN == 0, "hc_pack_weight_mix: bad shape");
+  at::Tensor reordered = w.contiguous().view({hc, hs / kBlockN, kBlockN, w.size(1)}).transpose(0, 1).reshape({N, w.size(1)});
+  return hc_pack_weight(reordered.contiguous());
+}
+
+/**
+ * Fused HC mix up-projection: out = mean_c(sigmoid(scale * x @ w_c^T) * xn[:, c]) where w_c is the c-th
+ * hs-row slice of the up weight. Equivalent to hc_linear_cpu(x, w, hc * hs, sigmoid, scale) followed by the
+ * mix apply, without materializing the [M, hc * hs] gate.
+ *
+ * x  : [M, K] bf16 low-rank activations
+ * wp : packed weight from hc_pack_weight_mix, [hc * hs, K]
+ * xn : [M, hc * hs] bf16 normalized HC input
+ * return [M, hs] bf16
+ */
+at::Tensor hc_linear_mix_cpu(const at::Tensor& x, const at::Tensor& wp, const at::Tensor& xn, int64_t hc, double scale) {
+  CHECK_DIM(2, x);
+  CHECK_DIM(2, wp);
+  CHECK_DIM(2, xn);
+  CHECK_INPUT(x);
+  CHECK_INPUT(wp);
+  CHECK_INPUT(xn);
+  TORCH_CHECK(
+      x.scalar_type() == at::kBFloat16 && wp.scalar_type() == at::kBFloat16 && xn.scalar_type() == at::kBFloat16,
+      "hc_linear_mix_cpu expects bf16");
+  const int64_t M = x.size(0);
+  const int64_t K = x.size(1);
+  const int64_t N = wp.size(0);
+  const int64_t hs = N / hc;
+  TORCH_CHECK(hc >= 1 && hc <= kMaxMixHc && hs * hc == N && hs % kBlockN == 0, "hc_linear_mix_cpu: bad hc");
+  TORCH_CHECK(wp.size(1) == K && K % TILE_K == 0, "hc_linear_mix_cpu: K mismatch");
+  TORCH_CHECK(xn.size(0) == M && xn.size(1) == N, "hc_linear_mix_cpu: xn shape mismatch");
+
+  auto out = at::empty({M, hs}, x.options());
+  if (M == 0) {
+    return out;
+  }
+  auto* o = out.data_ptr<at::BFloat16>();
+  const auto* xp = x.data_ptr<at::BFloat16>();
+  const auto* xnp = xn.data_ptr<at::BFloat16>();
+  const auto* w = wp.data_ptr<at::BFloat16>();
+  const float sc = static_cast<float>(scale);
+  if (M > kMaxGemvM) {
+    hc_mix_brgemm_impl(o, xp, xnp, w, M, hs, hc, K, sc);
+    return out;
+  }
+  const int64_t nth = at::get_num_threads();
+  const int64_t JB = hs / kBlockN;
+  const int64_t units = K / TILE_K;
+  const int64_t KS = JB >= nth ? 1 : std::min<int64_t>(units, div_up(nth, JB));
+  auto part = at::empty({KS > 1 ? JB * KS * hc * M * kBlockN : 0}, x.options().dtype(at::kFloat));
+  float* pp = part.data_ptr<float>();
+  switch (M) {
+#define HC_MIX_CASE(m) \
+  case m:              \
+    hc_mix_gemv_impl<m>(o, xp, xnp, w, pp, hs, hc, K, KS, sc); \
+    break;
+    HC_MIX_CASE(1)
+    HC_MIX_CASE(2)
+    HC_MIX_CASE(3)
+    HC_MIX_CASE(4)
+    HC_MIX_CASE(5)
+    HC_MIX_CASE(6)
+    HC_MIX_CASE(7)
+    default:
+      hc_mix_gemv_impl<8>(o, xp, xnp, w, pp, hs, hc, K, KS, sc);
+      break;
+#undef HC_MIX_CASE
   }
   return out;
 }

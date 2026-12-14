@@ -22,6 +22,12 @@ _HC_ACT_SILU = 1
 _HC_ACT_SIGMOID = 2
 _HC_ACT_TWO_SIGMOID = 3
 
+# GatedResidual CPU weight layouts (pack_cpu_weights).
+_CPU_UNPACKED = 0
+_CPU_PACKED = 1
+# Also packs the mix up weight for the fused hc_linear_mix_cpu.
+_CPU_PACKED_MIX = 2
+
 
 def _compile_unless_tracing(fn):
     """torch.compile fn for eager callers; inline it when already being traced.
@@ -182,7 +188,7 @@ class GatedResidual(nn.Module):
             self._mix_flydsl_weights = None
             self._mix_flydsl_weight_key = None
 
-        self._cpu_packed = False
+        self._cpu_packed = _CPU_UNPACKED
         self._gate_stream = None
         if use_combine:
             self.block_inject_weight = nn.Linear(
@@ -219,7 +225,7 @@ class GatedResidual(nn.Module):
             input_mix_weight_up: torch.Tensor,
             hc: int,
             hs: int,
-            cpu_packed: bool,
+            cpu_packed: int,
         ) -> torch.Tensor:
             if cpu_packed:
                 lowrank = input_mix_weight_up.shape[1]
@@ -230,6 +236,14 @@ class GatedResidual(nn.Module):
                     _HC_ACT_SILU,
                     1.0 / hc,
                 )
+                if cpu_packed == _CPU_PACKED_MIX:
+                    return torch.ops.sgl_kernel.hc_linear_mix_cpu(
+                        input_mix_weight,
+                        input_mix_weight_up,
+                        hyper_input_normed.contiguous(),
+                        hc,
+                        1.0,
+                    )
                 input_mix_weight = torch.ops.sgl_kernel.hc_linear_cpu(
                     input_mix_weight,
                     input_mix_weight_up,
@@ -299,14 +313,24 @@ class GatedResidual(nn.Module):
         """Repack the HC linear weights in place for hc_linear_cpu (CPU only)."""
         if not _is_cpu:
             return
+        fuse_mix = (
+            self.hc_count <= 8
+            and self.hidden_size % 32 == 0
+            and self.params_dtype == torch.bfloat16
+        )
         for name in ("input_mix_weight_down", "input_mix_weight_up", "block_inject_weight"):
             linear = getattr(self, name, None)
             if linear is None:
                 continue
-            linear.weight.data = torch.ops.sgl_kernel.hc_pack_weight(
-                linear.weight.data.contiguous()
-            )
-        self._cpu_packed = True
+            weight = linear.weight.data.contiguous()
+            if name == "input_mix_weight_up" and fuse_mix:
+                # Rows reordered for hc_linear_mix_cpu; only that op may read it.
+                linear.weight.data = torch.ops.sgl_kernel.hc_pack_weight_mix(
+                    weight, self.hc_count
+                )
+            else:
+                linear.weight.data = torch.ops.sgl_kernel.hc_pack_weight(weight)
+        self._cpu_packed = _CPU_PACKED_MIX if fuse_mix else _CPU_PACKED
 
     def _flydsl_mix_ok(self) -> bool:
         if self._mix_flydsl_ok is None:

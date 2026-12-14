@@ -37,6 +37,24 @@ class TestHcLinear(CustomTestCase):
         self.assertEqual(out.shape, (M, N))
         torch.testing.assert_close(out, ref, atol=2e-2, rtol=2e-2)
 
+    @parametrize(M=[1, 3, 8, 9, 33, 128], hc=[4, 5], K=[64, 256])
+    def test_hc_linear_mix(self, M, hc, K):
+        hs = 256
+        x = torch.randn(M, K, dtype=torch.bfloat16)
+        xn = torch.randn(M, hc * hs, dtype=torch.bfloat16)
+        w = torch.randn(hc * hs, K, dtype=torch.bfloat16) * 0.05
+        out = torch.ops.sgl_kernel.hc_linear_mix_cpu(
+            x, torch.ops.sgl_kernel.hc_pack_weight_mix(w, hc), xn, hc, 1.0
+        )
+        gate = torch.ops.sgl_kernel.hc_linear_cpu(
+            x, torch.ops.sgl_kernel.hc_pack_weight(w), hc * hs, 2, 1.0
+        )
+        ref = (
+            (gate.float() * xn.float()).unflatten(-1, (hc, hs)).mean(-2)
+        ).to(torch.bfloat16)
+        self.assertEqual(out.shape, (M, hs))
+        torch.testing.assert_close(out, ref, atol=1e-2, rtol=1e-2)
+
     @parametrize(M=[1, 7, 128], hc=[4, 5], w_dtype=[torch.bfloat16, torch.float32])
     def test_hc_combine_apply_norm(self, M, hc, w_dtype):
         hs, eps = 256, 1e-6
