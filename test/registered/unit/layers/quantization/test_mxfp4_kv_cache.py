@@ -152,6 +152,36 @@ class TestMXFP4SparseAttentionFallback(CustomTestCase):
         torch.testing.assert_close(out.float(), ref.float(), atol=3e-3, rtol=0)
         self.assertEqual(out[5].abs().max().item(), 0.0)
 
+    def test_cpu_kernel_prefill_rows_match_reference(self):
+        # Causal prefill rows selecting 4-token blocks plus the partial tail take the grouped AMX path.
+        torch.manual_seed(3)
+        rows, keys, heads, ratio, topk_blocks = 200, 1200, 8, 4, 64
+        q = torch.randn(rows, heads, 256, dtype=torch.bfloat16)
+        k_rows = quantize_kv_mxfp4_reference(torch.randn(keys, 1, 256))
+        v_rows = quantize_kv_mxfp4_reference(torch.randn(keys, 1, 256))
+        token_slots = torch.full(
+            (rows, topk_blocks * ratio + ratio - 1), -1, dtype=torch.int32
+        )
+        for r in range(rows):
+            visible = keys - rows + r + 1
+            nb = visible // ratio
+            blocks = torch.randperm(nb)[:topk_blocks]
+            tok = (blocks[:, None] * ratio + torch.arange(ratio)).reshape(-1)
+            sel = torch.cat([tok, torch.arange(nb * ratio, visible)])
+            token_slots[r, : sel.numel()] = sel.int()
+        token_slots[7] = -1
+        out = qsa_sparse_attention(q, k_rows, v_rows, token_slots, 0.0625)
+        kd = dequantize_kv_mxfp4(k_rows).float()[:, 0]
+        vd = dequantize_kv_mxfp4(v_rows).float()[:, 0]
+        ref = torch.zeros(rows, heads, 256)
+        for r in range(rows):
+            sel = token_slots[r][token_slots[r] >= 0].long()
+            if sel.numel():
+                p = torch.softmax(q[r].float() @ kd[sel].t() * 0.0625, -1)
+                ref[r] = p @ vd[sel]
+        torch.testing.assert_close(out.float(), ref, atol=3e-3, rtol=0)
+        self.assertEqual(out[7].abs().max().item(), 0.0)
+
     def test_rejects_non_mxfp4_uint8_cache(self):
         q = torch.randn(1, 8, 256, dtype=torch.bfloat16)
         cache = torch.zeros(4, 1, 128, dtype=torch.uint8)

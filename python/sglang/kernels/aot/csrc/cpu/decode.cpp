@@ -2344,6 +2344,15 @@ void decode_attention_cpu(
  * \param sm_scale Softmax scale applied to q.k.
  * \return [rows, num_heads, head_size_v]; rows without any valid slot are zero.
  */
+bool qsa_sparse_attention_prefill_amx(
+    at::Tensor& output,
+    const at::Tensor& query,
+    const at::Tensor& kc,
+    const at::Tensor& vc,
+    const at::Tensor& slots,
+    const at::Tensor& valid_lens,
+    double sm_scale);
+
 at::Tensor qsa_sparse_attention_cpu(
     at::Tensor& query, at::Tensor& k_buffer, at::Tensor& v_buffer, at::Tensor& slots_in, double sm_scale) {
   CHECK_LAST_DIM_CONTIGUOUS_INPUT(query);
@@ -2481,6 +2490,11 @@ at::Tensor qsa_sparse_attention_cpu(
       vbuf = vc;
       packed = false;
     });
+  }
+
+  // many rows over a compact dequantized KV range: group rows and run AMX flash attention with selection masks
+  if (mxfp4 && !packed && qsa_sparse_attention_prefill_amx(output, query, kbuf, vbuf, slots, valid_lens, sm_scale)) {
+    return output;
   }
 
   AT_DISPATCH_REDUCED_FLOATING_TYPES(query.scalar_type(), "qsa_sparse_attention_kernel", [&] {
