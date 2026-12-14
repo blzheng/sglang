@@ -268,6 +268,13 @@ at::Tensor qsa_logical_to_physical_cpu(
     at::Tensor& logical, at::Tensor& seq_ids, at::Tensor& seq_lens, at::Tensor& table);
 at::Tensor qsa_mqa_prefill_cpu(
     at::Tensor& q, at::Tensor& k, at::Tensor& row_starts, at::Tensor& row_ends, double divisor);
+at::Tensor qsa_mqa_decode_cpu(
+    at::Tensor& q,
+    at::Tensor& k_cache,
+    at::Tensor& page_table,
+    at::Tensor& context_lens,
+    int64_t max_model_len,
+    double divisor);
 
 at::Tensor qsa_expand_block_indices_cpu(
     at::Tensor& block_indices,
@@ -922,6 +929,8 @@ TORCH_LIBRARY_FRAGMENT(sgl_kernel, m) {
   m.impl("qsa_topk_cpu", torch::kCPU, &qsa_topk_cpu);
   m.def("qsa_mqa_prefill_cpu(Tensor q, Tensor k, Tensor row_starts, Tensor row_ends, float divisor) -> Tensor");
   m.impl("qsa_mqa_prefill_cpu", torch::kCPU, &qsa_mqa_prefill_cpu);
+  m.def("qsa_mqa_decode_cpu(Tensor q, Tensor k_cache, Tensor page_table, Tensor context_lens, int max_model_len, float divisor) -> Tensor");
+  m.impl("qsa_mqa_decode_cpu", torch::kCPU, &qsa_mqa_decode_cpu);
   m.def("qsa_logical_to_physical_cpu(Tensor logical, Tensor seq_ids, Tensor seq_lens, Tensor table) -> Tensor");
   m.impl("qsa_logical_to_physical_cpu", torch::kCPU, &qsa_logical_to_physical_cpu);
   m.def(

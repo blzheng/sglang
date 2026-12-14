@@ -141,6 +141,31 @@ class TestQSAIndexerSelection(CustomTestCase):
                     out[finite], ref[finite], atol=1e-4, rtol=1e-5
                 )
 
+    def test_mqa_decode_matches_torch_reference(self):
+        from sglang.srt.layers.attention.qsa.mqa import torch_qsa_mqa_decode
+
+        for dtype in (torch.bfloat16, torch.float32, torch.float8_e4m3fn):
+            for heads in (1, 4):
+                rows, pages, ps, dim, max_pages = 9, 40, 16, 128, 12
+                q = torch.randn(rows, heads, dim).to(dtype)
+                cache = torch.randn(pages, ps, 1, dim).to(dtype)
+                table = torch.randint(0, pages, (rows, max_pages), dtype=torch.int32)
+                table[0, 5:] = -1
+                lens = torch.randint(0, max_pages * ps + 1, (rows,), dtype=torch.int32)
+                lens[0] = 5 * ps
+                for max_len in (max_pages * ps + 20, max_pages * ps - 7):
+                    ref = torch_qsa_mqa_decode(q, cache, table, lens, max_len)
+                    out = torch.ops.sgl_kernel.qsa_mqa_decode_cpu(
+                        q, cache, table, lens, max_len, dim**0.5
+                    )
+                    self.assertTrue(
+                        torch.equal(torch.isinf(ref), torch.isinf(out)), (dtype, heads)
+                    )
+                    finite = ~torch.isinf(ref)
+                    torch.testing.assert_close(
+                        out[finite], ref[finite], atol=1e-4, rtol=1e-5
+                    )
+
     def test_logical_to_physical_matches_torch_reference(self):
         batch, width, rows, topk = 3, 200, 40, 64
         for table_dtype in (torch.int32, torch.int64):

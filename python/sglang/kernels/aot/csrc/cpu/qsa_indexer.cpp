@@ -1,3 +1,5 @@
+#include <immintrin.h>
+
 #include <algorithm>
 #include <cmath>
 #include <limits>
@@ -16,6 +18,51 @@ inline float score_or_lowest(float x) {
 inline int64_t floor_div(int64_t a, int64_t b) {
   int64_t q = a / b;
   return (a % b != 0 && ((a < 0) != (b < 0))) ? q - 1 : q;
+}
+
+
+template <typename T>
+inline void to_float_row(const T* src, float* dst, int64_t n) {
+  for (int64_t i = 0; i < n; ++i) dst[i] = static_cast<float>(src[i]);
+}
+
+// e4m3fn byte -> fp32 exactly: place sign/exponent/mantissa into fp16 fields, widen, and rescale by 2^8
+// (exponent bias 15 vs 7). Valid for every finite e4m3fn value including subnormals.
+template <>
+inline void to_float_row<at::Float8_e4m3fn>(const at::Float8_e4m3fn* src, float* dst, int64_t n) {
+  int64_t i = 0;
+#if defined(__AVX512F__)
+  const __m512 scale = _mm512_set1_ps(256.f);
+  for (; i + 16 <= n; i += 16) {
+    const __m256i h = _mm256_cvtepu8_epi16(_mm_loadu_si128(reinterpret_cast<const __m128i*>(src + i)));
+    const __m256i mag = _mm256_slli_epi16(_mm256_and_si256(h, _mm256_set1_epi16(0x7f)), 7);
+    const __m256i sign = _mm256_slli_epi16(_mm256_and_si256(h, _mm256_set1_epi16(0x80)), 8);
+    _mm512_storeu_ps(dst + i, _mm512_mul_ps(_mm512_cvtph_ps(_mm256_or_si256(mag, sign)), scale));
+  }
+#endif
+  for (; i < n; ++i) dst[i] = static_cast<float>(src[i]);
+}
+
+// sum_h max(q[h] . k, 0) for H query heads against one key row (dim is a multiple of 16).
+template <int H>
+inline float relu_dot_sum(const float* q, const float* k, int64_t dim) {
+  float sum = 0.f;
+#if defined(__AVX512F__)
+  __m512 acc[H];
+  for (int h = 0; h < H; ++h) acc[h] = _mm512_setzero_ps();
+  for (int64_t j = 0; j < dim; j += 16) {
+    const __m512 kv = _mm512_loadu_ps(k + j);
+    for (int h = 0; h < H; ++h) acc[h] = _mm512_fmadd_ps(_mm512_loadu_ps(q + h * dim + j), kv, acc[h]);
+  }
+  for (int h = 0; h < H; ++h) sum += std::max(_mm512_reduce_add_ps(acc[h]), 0.f);
+#else
+  for (int h = 0; h < H; ++h) {
+    float a = 0.f;
+    for (int64_t j = 0; j < dim; ++j) a += q[h * dim + j] * k[j];
+    sum += std::max(a, 0.f);
+  }
+#endif
+  return sum;
 }
 
 }  // anonymous namespace
@@ -236,6 +283,107 @@ at::Tensor qsa_mqa_prefill_cpu(
     run(std::integral_constant<int, 1>{});
   } else {
     TORCH_CHECK(false, "qsa_mqa_prefill_cpu: unsupported head count ", heads);
+  }
+  return logits;
+}
+
+/**
+ * \brief Fused paged MQA decode logits: logits[r, n] = sum_h relu(q[r, h] . k_cache[page_table[r, n / ps], n % ps]) / divisor
+ *        for n < context_lens[r], -inf for the rest of the row. Reads the paged cache in place instead of
+ *        gathering a [rows, keys, dim] copy.
+ * \param q [rows, heads, dim] bf16/fp32/fp8_e4m3fn.  \param k_cache [pages, page_size, 1, dim], same dtype as q.
+ * \param page_table [rows, max_pages] int32/int64 (negative entries are never read for valid keys).
+ * \param context_lens [rows].  \return [rows, max_model_len] fp32.
+ */
+at::Tensor qsa_mqa_decode_cpu(
+    at::Tensor& q,
+    at::Tensor& k_cache,
+    at::Tensor& page_table,
+    at::Tensor& context_lens,
+    int64_t max_model_len,
+    double divisor) {
+  CHECK_DIM(3, q);
+  CHECK_DIM(4, k_cache);
+  CHECK_DIM(2, page_table);
+  TORCH_CHECK(k_cache.size(2) == 1 && k_cache.size(3) == q.size(2), "qsa_mqa_decode_cpu: k_cache must be [pages, ps, 1, dim]");
+  TORCH_CHECK(k_cache.scalar_type() == q.scalar_type(), "qsa_mqa_decode_cpu: q/k_cache dtype mismatch");
+  TORCH_CHECK(k_cache.stride(3) == 1 && k_cache.stride(1) == k_cache.size(3), "qsa_mqa_decode_cpu: k_cache must be contiguous");
+  const int64_t rows = q.size(0), heads = q.size(1), dim = q.size(2);
+  const int64_t ps = k_cache.size(1), max_pages = page_table.size(1);
+  TORCH_CHECK(page_table.size(0) == rows && context_lens.numel() == rows, "qsa_mqa_decode_cpu: bad row count");
+  at::Tensor qc = q.contiguous();
+  at::Tensor table = page_table.to(at::kLong).contiguous();
+  at::Tensor lens = context_lens.to(at::kLong).contiguous();
+  auto logits = at::empty({rows, max_model_len}, q.options().dtype(at::kFloat));
+  if (rows == 0 || max_model_len == 0) {
+    return logits;
+  }
+  const int64_t* tp = table.data_ptr<int64_t>();
+  const int64_t* lp = lens.data_ptr<int64_t>();
+  float* out = logits.data_ptr<float>();
+  const float div = static_cast<float>(divisor);
+  const float neg_inf = -std::numeric_limits<float>::infinity();
+  TORCH_CHECK(dim % 16 == 0, "qsa_mqa_decode_cpu: dim must be a multiple of 16");
+  constexpr int64_t kBlock = 128;
+  const int64_t blocks_per_row = (max_model_len + kBlock - 1) / kBlock;
+
+  auto run = [&](auto h_tag, auto dtype_tag) {
+    constexpr int H = decltype(h_tag)::value;
+    using scalar_t = decltype(dtype_tag);
+    const scalar_t* qp = qc.data_ptr<scalar_t>();
+    const scalar_t* kc = k_cache.data_ptr<scalar_t>();
+    const int64_t page_stride = k_cache.stride(0);
+    at::parallel_for(0, rows * blocks_per_row, 1, [&](int64_t begin, int64_t end) {
+      std::vector<float> qf(H * dim), kf(dim);
+      int64_t cur_row = -1;
+      for (int64_t task = begin; task < end; ++task) {
+        const int64_t r = task / blocks_per_row;
+        const int64_t n0 = (task % blocks_per_row) * kBlock;
+        const int64_t n1 = std::min(max_model_len, n0 + kBlock);
+        const int64_t ctx = std::min({lp[r], max_model_len, max_pages * ps});
+        float* o = out + r * max_model_len;
+        const int64_t valid_end = std::min(n1, ctx);
+        for (int64_t n = std::max(valid_end, n0); n < n1; ++n) {
+          o[n] = neg_inf;
+        }
+        if (valid_end <= n0) continue;
+        if (cur_row != r) {
+          const scalar_t* qr = qp + r * H * dim;
+          to_float_row(qr, qf.data(), H * dim);
+          cur_row = r;
+        }
+        for (int64_t n = n0; n < valid_end; ++n) {
+          const int64_t page = n / ps;
+          const int64_t pid = tp[r * max_pages + page];
+          const scalar_t* kr = kc + std::max<int64_t>(pid, 0) * page_stride + (n % ps) * dim;
+          to_float_row(kr, kf.data(), dim);
+          const float sum = relu_dot_sum<H>(qf.data(), kf.data(), dim);
+          o[n] = sum / div;
+        }
+      }
+    });
+  };
+  auto dispatch_heads = [&](auto dtype_tag) {
+    if (heads == 4) {
+      run(std::integral_constant<int, 4>{}, dtype_tag);
+    } else if (heads == 8) {
+      run(std::integral_constant<int, 8>{}, dtype_tag);
+    } else if (heads == 2) {
+      run(std::integral_constant<int, 2>{}, dtype_tag);
+    } else if (heads == 1) {
+      run(std::integral_constant<int, 1>{}, dtype_tag);
+    } else {
+      TORCH_CHECK(false, "qsa_mqa_decode_cpu: unsupported head count ", heads);
+    }
+  };
+  if (q.scalar_type() == at::kBFloat16) {
+    dispatch_heads(at::BFloat16());
+  } else if (q.scalar_type() == at::kFloat) {
+    dispatch_heads(float());
+  } else if (q.scalar_type() == at::kFloat8_e4m3fn) {
+    dispatch_heads(at::Float8_e4m3fn());
+  } else {
+    TORCH_CHECK(false, "qsa_mqa_decode_cpu: unsupported dtype ", q.scalar_type());
   }
   return logits;
 }

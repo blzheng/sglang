@@ -774,6 +774,26 @@ def qsa_mqa_decode(
             score_scale,
             min_scored_len=min_scored_len,
         )
+    if (
+        q.device.type == "cpu"
+        and q.ndim == 3
+        and q.shape[1] in (1, 2, 4, 8)
+        and q.shape[2] % 16 == 0
+        and q.dtype in (torch.bfloat16, torch.float32, torch.float8_e4m3fn)
+        and k_cache.dtype == q.dtype
+        and k_cache.ndim == 4
+        and k_cache.is_contiguous()
+        and hasattr(torch.ops.sgl_kernel, "qsa_mqa_decode_cpu")
+    ):
+        _validate_decode_inputs(q, k_cache, page_table, context_lens)
+        return torch.ops.sgl_kernel.qsa_mqa_decode_cpu(
+            q,
+            k_cache,
+            page_table,
+            context_lens,
+            max_model_len,
+            score_scale or math.sqrt(q.shape[-1]),
+        )
     return torch_qsa_mqa_decode(
         q, k_cache, page_table, context_lens, max_model_len, score_scale
     )
