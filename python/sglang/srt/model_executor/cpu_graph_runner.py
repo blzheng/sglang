@@ -17,6 +17,7 @@
 
 from __future__ import annotations
 
+import collections
 import bisect
 import copy
 import itertools
@@ -438,6 +439,50 @@ if TYPE_CHECKING:
     from sglang.srt.model_executor.model_runner import ModelRunner
 
 
+# Guards that only re-check the structure of the module tree: hooks stay
+# empty, instance dicts do not shadow class attributes, and registered
+# parameters/submodules are not swapped. Serving never changes these after
+# capture, yet they make up most of the ~34k guards on a full-model graph and
+# dominate Dynamo cache lookup on every replay. Value guards (CONSTANT_MATCH,
+# CLOSURE_MATCH, tensor and global-state guards) are always kept.
+_CPU_STRUCTURAL_GUARD_TYPES = frozenset(
+    (
+        "EMPTY_NN_MODULE_HOOKS_DICT",
+        "NOT_PRESENT_IN_GENERIC_DICT",
+        "HASATTR",
+        "DICT_KEYS_MATCH",
+        "DICT_CONTAINS",
+        "DICT_NOT_CONTAINS",
+        "SEQUENCE_LENGTH",
+    )
+)
+
+
+def _is_structural_guard(entry) -> bool:
+    if entry.guard_type in _CPU_STRUCTURAL_GUARD_TYPES:
+        return True
+    if not entry.has_value:
+        return False
+    value = entry.value
+    if entry.guard_type == "TYPE_MATCH":
+        return type(value) in (dict, collections.OrderedDict) or isinstance(
+            value, torch.nn.Module
+        )
+    if entry.guard_type == "ID_MATCH":
+        return isinstance(value, (torch.nn.Parameter, torch.nn.Module))
+    return False
+
+
+def _cpu_guard_filter(entries):
+    return [not _is_structural_guard(e) for e in entries]
+
+
+def _cpu_compile_options() -> Optional[dict]:
+    if not envs.SGLANG_CPU_GRAPH_STRUCTURAL_GUARD_FILTER.get():
+        return None
+    return {"guard_filter_fn": _cpu_guard_filter}
+
+
 @contextmanager
 def patch_model(
     model: torch.nn.Module,
@@ -467,6 +512,7 @@ def patch_model(
                     _make_compile_wrapper(model, model_forward),
                     backend=compile_backend,
                     dynamic=dynamic,
+                    options=_cpu_compile_options(),
                 )
         else:
             yield model.forward

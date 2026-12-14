@@ -1537,6 +1537,9 @@ class Envs:
     # CPU TP speculative decoding: greedy draft / verify tokens come from per-rank
     # vocab-shard argmax plus a small (max, index) all-gather, not full-vocab logits.
     SGLANG_CPU_SHARDED_ARGMAX = EnvBool(True)
+    # CPU torch.compile: skip Dynamo guards that only re-check module-tree
+    # structure (hooks, attribute presence, parameter identity).
+    SGLANG_CPU_GRAPH_STRUCTURAL_GUARD_FILTER = EnvBool(True)
     SGLANG_TRITON_DECODE_SPLIT_TILE_SIZE = EnvInt(256)
 
     # ===================================================================
