@@ -622,12 +622,40 @@ def _ll_keys(keys: torch.Tensor, tp_group) -> Optional[torch.Tensor]:
     return tokens
 
 
+def cpu_sharded_argmax(
+    logits: torch.Tensor, start: int, valid: int, tp_group
+) -> torch.Tensor:
+    """[rows] int64 ``torch.argmax`` of the full-vocabulary row, from this rank's
+    columns [0, valid) (global ids ``start + column``) and an all-gather of one
+    fp32 (max, id) pair per row. Ties resolve to the lowest id: the row max is the
+    first occurrence within a rank, and ranks hold ascending vocab ranges."""
+    if valid > 0:
+        vals, idx = logits[:, :valid].max(dim=-1)
+        local = torch.stack([vals.float(), (idx + start).float()], dim=-1)
+    else:
+        local = logits.new_zeros((logits.shape[0], 2), dtype=torch.float32)
+        local[:, 0] = float("-inf")
+    world = tp_group.world_size
+    if world == 1:
+        return local[:, 1].long()
+    gathered = tp_group.all_gather(local, dim=0).view(world, -1, 2)
+    best_rank = gathered[..., 0].argmax(dim=0, keepdim=True)
+    return gathered[..., 1].gather(0, best_rank).squeeze(0).long()
+
+
 def sharded_target_tokens(
     logits: torch.Tensor,
     shard: VocabShard,
     tp_group,
 ) -> torch.Tensor:
     """[rows] token ids over the whole vocabulary from every rank's logits shard."""
+    if logits.is_cpu:
+        return cpu_sharded_argmax(
+            logits,
+            shard.start,
+            max(0, min(shard.valid, shard.vocab_size - shard.start)),
+            tp_group,
+        )
     # The final TP rank may have fewer valid vocabulary columns than its padded
     # local LM-head output.  Every rank must nevertheless enter the collective
     # with the same key shape, so derive the split count from the rank-uniform
@@ -686,6 +714,8 @@ def gather_full_logits(
 ) -> torch.Tensor:
     """The FP32 [rows, vocab_size] logits the stock verify builds: all-gather, slice
     to the vocabulary, cast."""
+    if logits.is_cpu:
+        return tp_group.all_gather(logits, dim=-1)[:, : shard.vocab_size].float()
     tp, rows = tp_group.world_size, logits.shape[0]
     # all_gather_into_tensor, not all_gather: the latter allocates in symmetric
     # memory, which the post-verify graph capture cannot record

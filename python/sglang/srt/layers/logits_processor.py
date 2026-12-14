@@ -123,6 +123,17 @@ def _runtime_optimized_vocab_shards_enabled() -> bool:
     return envs.SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION.get()
 
 
+def _cpu_sharded_argmax_enabled() -> bool:
+    return _is_cpu and envs.SGLANG_CPU_SHARDED_ARGMAX.get()
+
+
+def _plain_vocab_parallel_head(lm_head) -> bool:
+    return (
+        isinstance(lm_head, VocabParallelEmbedding)
+        and lm_head.shard_indices.num_added_elements_padded == 0
+    )
+
+
 # Target-verify logits formats a graph runner captures for a sharded-verify processor.
 VERIFY_VOCAB_SHARDS = "vocab_shards"
 VERIFY_FULL_LOGITS = "full_logits"
@@ -240,6 +251,9 @@ class LogitsProcessorOutput:
     # When set, next_token_logits is this rank's [#seq, V / tp] vocabulary shard,
     # laid out as this VocabShard describes.
     next_token_logits_vocab_shard: Optional[Any] = None
+    # CPU greedy draft: the full-vocabulary argmax of each row, [#seq] int64. When
+    # set, next_token_logits holds only this rank's vocabulary shard.
+    next_token_argmax: Optional[torch.Tensor] = None
 
     # Post-norm last-layer hidden states of every token, kept under full capture
     # when `hidden_states` holds the aux hidden states
@@ -553,7 +567,7 @@ class LogitsProcessor(nn.Module):
         self.defer_verify_gather = False
         self.defer_plain_gather = envs.SGLANG_OPT_DFLASH_DEFER_PLAIN_GATHER.get()
         self._sharded_verify_eligible = (
-            _runtime_optimized_vocab_shards_enabled()
+            (_runtime_optimized_vocab_shards_enabled() or _cpu_sharded_argmax_enabled())
             and self.do_tensor_parallel_all_gather
             and not self.use_attn_tp_group
             and not self.do_tensor_parallel_all_gather_dp_attn
@@ -566,6 +580,9 @@ class LogitsProcessor(nn.Module):
         # full-vocabulary gather even when the runtime master switch is on.
         self.sharded_verify = False
         self._sharded_verify_temperature_keys = False
+        # Set before graph capture by a CPU draft worker that only reads the
+        # greedy top-1 of its logits (see enable_cpu_draft_argmax).
+        self.cpu_draft_argmax = False
         self.final_logit_softcapping = getattr(
             self.config, "final_logit_softcapping", None
         )
@@ -621,6 +638,17 @@ class LogitsProcessor(nn.Module):
         self.sharded_verify = self._sharded_verify_eligible
         self._sharded_verify_temperature_keys = temperature_keys
 
+    def enable_cpu_draft_argmax(self) -> None:
+        """Opt in a CPU draft consumer that reads only ``next_token_argmax``."""
+        self.cpu_draft_argmax = (
+            _cpu_sharded_argmax_enabled()
+            and not self.final_logit_softcapping
+            and not self.use_attn_tp_group
+            and not self.do_tensor_parallel_all_gather_dp_attn
+            and not self.use_tp_lm_head_all_to_all
+            and not self.return_full_logits
+        )
+
     def verify_uses_vocab_shards(self, forward_batch: ForwardBatch) -> bool:
         """Whether this target verify keeps its logits as vocabulary shards.
 
@@ -656,6 +684,10 @@ class LogitsProcessor(nn.Module):
             get_is_capture_mode,
         )
 
+        if _is_cpu:
+            # The CPU graph keeps one format: eagle_sample gathers the full
+            # vocabulary itself for a batch that cannot consume shards.
+            return forward_batch.forward_mode.is_target_verify()
         if get_is_capture_mode():
             # A runner capturing both formats names the one it is recording.
             return (
@@ -782,6 +814,25 @@ class LogitsProcessor(nn.Module):
         del hidden_states
 
         if not logits_metadata.extend_return_logprob:
+            if self.cpu_draft_argmax and _plain_vocab_parallel_head(lm_head):
+                from sglang.srt.distributed import get_tp_group
+                from sglang.srt.speculative.sharded_verify import cpu_sharded_argmax
+
+                logits = self._get_shard_logits(pruned_states, lm_head, logits_metadata)
+                start = lm_head.shard_indices.org_vocab_start_index
+                valid = lm_head.shard_indices.num_org_elements
+                return LogitsProcessorOutput(
+                    next_token_logits=logits,
+                    next_token_argmax=cpu_sharded_argmax(
+                        logits,
+                        start,
+                        max(0, min(valid, self.vocab_size - start)),
+                        get_tp_group(),
+                    ),
+                    hidden_states=hidden_states_to_store,
+                    last_hidden_states=last_hidden_states_to_store,
+                    mm_input_embeds=logits_metadata.mm_input_embeds,
+                )
             vocab_shard = self._verify_vocab_shard(lm_head, logits_metadata)
             if vocab_shard is not None:
                 return LogitsProcessorOutput(

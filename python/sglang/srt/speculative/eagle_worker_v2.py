@@ -185,6 +185,13 @@ def _prefill_graph_max_tokens(graph_runner: Optional[BaseRunner]) -> int:
     return 0
 
 
+def _draft_argmax(logits_output) -> torch.Tensor:
+    """[#seq, 1] greedy draft tokens."""
+    if logits_output.next_token_argmax is not None:
+        return logits_output.next_token_argmax.unsqueeze(-1)
+    return torch.argmax(logits_output.next_token_logits, dim=-1, keepdim=True)
+
+
 class EagleDraftWorker(EagleDraftWorkerBase):
     # Always-present draft dispatch. init_attention_backends resolves it before
     # graph capture; the class default keeps __new__-based test harnesses on stock.
@@ -357,7 +364,24 @@ class EagleDraftWorker(EagleDraftWorkerBase):
             draft_worker=self
         )
 
+    def _maybe_enable_cpu_draft_argmax(self):
+        # Without rejection sampling a topk=1 draft reads only the argmax of its
+        # logits; set before graph capture so the compiled draft skips the
+        # full-vocabulary gather.
+        if not (
+            _is_cpu
+            and self.topk == 1
+            and not get_spec().speculative_use_rejection_sampling
+        ):
+            return
+        from sglang.srt.layers.logits_processor import LogitsProcessor
+
+        for module in self.draft_runner.model.modules():
+            if isinstance(module, LogitsProcessor):
+                module.enable_cpu_draft_argmax()
+
     def init_cuda_graphs(self):
+        self._maybe_enable_cpu_draft_argmax()
         with (
             draft_pp_context(),
             draft_tp_context(self.parallel_layout),
@@ -986,9 +1010,7 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                             i + 1,
                         )
                     else:
-                        topk_index = torch.argmax(
-                            logits_output.next_token_logits, dim=-1, keepdim=True
-                        )
+                        topk_index = _draft_argmax(logits_output)
                         topk_p = torch.ones_like(topk_index, dtype=torch.float32)
                         forward_batch.positions.add_(1)
                 else:
@@ -1001,11 +1023,16 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                     forward_batch.positions.add_(1)
                 if self.draft_runner.model_config.model_is_mrope and mrope is None:
                     forward_batch.mrope_positions.add_(1)
+                vocab_bound = (
+                    logits_output.next_token_logits.shape[-1]
+                    if logits_output.next_token_argmax is None
+                    else self.draft_runner.model_config.vocab_size
+                )
                 maybe_detect_oob(
                     topk_index,
                     0,
-                    logits_output.next_token_logits.shape[-1],
-                    f"draft_forward step {i}: topk_index OOB vs vocab_size={logits_output.next_token_logits.shape[-1]}",
+                    vocab_bound,
+                    f"draft_forward step {i}: topk_index OOB vs vocab_size={vocab_bound}",
                 )
                 if self.hot_token_id is not None:
                     topk_index = self.hot_token_id[topk_index]
@@ -1324,6 +1351,10 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                 positions=batch.seq_lens,
                 fused=self.use_fused_draft_sample,
             )
+        elif logits_output.next_token_argmax is not None:
+            probs = None
+            topk_index = logits_output.next_token_argmax.unsqueeze(-1)
+            topk_p = torch.ones_like(topk_index, dtype=torch.float32)
         else:
             probs = renorm_draft_probs(
                 logits_output.next_token_logits, batch.sampling_info, False
@@ -1499,6 +1530,10 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                 draft_logits_output.hidden_states = draft_logits_output.hidden_states[
                     select_index
                 ]
+            if draft_logits_output.next_token_argmax is not None:
+                draft_logits_output.next_token_argmax = (
+                    draft_logits_output.next_token_argmax[select_index]
+                )
 
         # The always-present strategy returns captured top-1 or invokes this
         # unchanged selected-row stock sampler.
@@ -1519,9 +1554,7 @@ class EagleDraftWorker(EagleDraftWorkerBase):
             elif self.topk == 1:
                 # Gated to CUDA: see #26358 — ROCm's argmax tie-break corrupts
                 # MTP draft selection on FP8 logits.
-                ret_topk_index = torch.argmax(
-                    draft_logits_output.next_token_logits, dim=-1, keepdim=True
-                )
+                ret_topk_index = _draft_argmax(draft_logits_output)
                 ret_topk_p = torch.ones_like(ret_topk_index, dtype=torch.float32)
             else:
                 probs = renorm_draft_probs(

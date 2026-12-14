@@ -146,7 +146,8 @@ def bind_eagle_runtime_hooks(
     ]
     if (
         supports_sharded_verify
-        and type(model).__name__ in _SHARDED_VERIFY_TARGET_MODEL_CLASSES
+        # eagle_sample consumes CPU vocab shards for any target model.
+        and (_is_cpu or type(model).__name__ in _SHARDED_VERIFY_TARGET_MODEL_CLASSES)
         and len(processors) == 1
     ):
         # Only callers whose post-verify consumer understands the shard marker

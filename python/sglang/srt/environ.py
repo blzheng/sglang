@@ -1534,6 +1534,9 @@ class Envs:
     SGLANG_TORCH_DYNAMIC_SHAPE = EnvBool(False)
     # torch.compile backend for CPU graphs (defaults to "inductor"; "eager" or "aot_eager" for debugging)
     SGLANG_CPU_GRAPH_COMPILE_BACKEND = EnvStr("inductor")
+    # CPU TP speculative decoding: greedy draft / verify tokens come from per-rank
+    # vocab-shard argmax plus a small (max, index) all-gather, not full-vocab logits.
+    SGLANG_CPU_SHARDED_ARGMAX = EnvBool(True)
     SGLANG_TRITON_DECODE_SPLIT_TILE_SIZE = EnvInt(256)
 
     # ===================================================================

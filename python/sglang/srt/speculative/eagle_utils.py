@@ -831,17 +831,30 @@ def _sharded_sampling_applies(
     stays on the stock gathered path.
     """
     info = batch.sampling_info
+    # Not adjusts_logits: info may be the provider's VerifySamplingView.
+    adjusts_logits = (
+        grammar_mask is not None
+        or watermark
+        or has_custom_logit_processor
+        or info.step_penalties is not None
+        or info.logit_bias is not None
+    )
+    if _is_cpu:
+        # CPU verify always commits the argmax (_verify_uses_greedy), whatever the
+        # sampling parameters, so only logit edits and logprobs need the gather.
+        return (
+            verify_input.tree_topk == 1
+            and not adjusts_logits
+            and not batch.return_logprob
+            and not envs.SGLANG_SANITIZE_NAN_LOGITS.get()
+            and spec_allows_vocab_shards(get_spec())
+        )
     return (
         _is_cuda
         and verify_input.tree_topk == 1
         and sampling_allows_vocab_shards(
             info,
-            # Not adjusts_logits: info may be the provider's VerifySamplingView.
-            adjusts_logits=grammar_mask is not None
-            or watermark
-            or has_custom_logit_processor
-            or info.step_penalties is not None
-            or info.logit_bias is not None,
+            adjusts_logits=adjusts_logits,
             return_logprob=batch.return_logprob,
             has_local_keys=has_local_keys,
         )

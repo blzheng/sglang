@@ -2032,6 +2032,12 @@ class CPUGraphRunner:
             assert isinstance(output, LogitsProcessorOutput)
             return LogitsProcessorOutput(
                 next_token_logits=output.next_token_logits[: self.raw_num_token],
+                next_token_logits_vocab_shard=output.next_token_logits_vocab_shard,
+                next_token_argmax=(
+                    output.next_token_argmax[: self.raw_num_token]
+                    if output.next_token_argmax is not None
+                    else None
+                ),
                 hidden_states=(
                     output.hidden_states[: self.raw_num_token]
                     if output.hidden_states is not None
