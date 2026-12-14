@@ -3,7 +3,7 @@
 import copy
 import logging
 from contextlib import ExitStack
-from typing import Optional
+from typing import Iterable, Optional, Tuple
 
 import torch
 from torch import nn
@@ -11,6 +11,8 @@ from transformers import PretrainedConfig
 
 from sglang.srt.environ import envs
 from sglang.srt.eplb.expert_distribution import get_global_expert_distribution_recorder
+from sglang.srt.layers.amx_utils import _amx_process_weight_after_loading
+from sglang.srt.layers.hyperconnection import GatedResidual
 from sglang.srt.layers.layernorm import GemmaRMSNorm
 from sglang.srt.layers.logits_processor import LogitsProcessor
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
@@ -23,7 +25,7 @@ from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.models.qwen3_5_mtp import Qwen3_5ForCausalLMMTP
 from sglang.srt.models.qwen4_exp import Qwen4ExpModel
 from sglang.srt.runtime_context import get_model, get_parallel
-from sglang.srt.utils import is_npu
+from sglang.srt.utils import is_cpu, is_npu, use_intel_amx_backend
 
 logger = logging.getLogger(__name__)
 
@@ -119,16 +121,27 @@ class Qwen4ExpForCausalLMMTP(Qwen3_5ForCausalLMMTP):
         self._init_pre_fc_norms(config)
         return self._fuse_residual_linear_shared
 
+    @staticmethod
+    def _apply_fc(linear: nn.Linear, x: torch.Tensor) -> torch.Tensor:
+        if use_intel_amx_backend(linear):
+            out = torch.ops.sgl_kernel.weight_packed_linear(
+                x.reshape(-1, x.shape[-1]), linear.weight, None, True
+            )
+            return out.view(*x.shape[:-1], out.shape[-1])
+        return linear(x)
+
     def _fuse_residual_linear_shared(
         self, input_embeds: torch.Tensor, hidden_states: torch.Tensor
     ) -> torch.Tensor:
-        input_embeds = self.fc_embedding(self.pre_fc_norm_embedding(input_embeds))
+        input_embeds = self._apply_fc(
+            self.fc_embedding, self.pre_fc_norm_embedding(input_embeds)
+        )
         orig_shape = hidden_states.shape
         hidden_states = self.pre_fc_norm_hidden(hidden_states)
         decoder_view = hidden_states.view(
             *hidden_states.shape[:-1], self.hc_count, self.hidden_size
         )
-        encoder_inputs = self.fc_hidden(decoder_view)
+        encoder_inputs = self._apply_fc(self.fc_hidden, decoder_view)
         return (input_embeds.unsqueeze(-2) + encoder_inputs).view(orig_shape)
 
     def _fuse_standard(
@@ -203,6 +216,21 @@ class Qwen4ExpForCausalLMMTP(Qwen3_5ForCausalLMMTP):
 
         assert hc_hidden_states.shape[-1] == self.hc_count * self.hidden_size
         logits_output.hidden_states = hc_hidden_states
+
+    def load_weights(
+        self, weights: Iterable[Tuple[str, torch.Tensor]], is_mtp: bool = False
+    ):
+        loaded_params = super().load_weights(weights, is_mtp=is_mtp)
+        if is_cpu():
+            # The target model packs these in its own load_weights; without this
+            # the draft runs HC and the input fusion through unpacked eager GEMMs.
+            for module in self.modules():
+                if isinstance(module, GatedResidual):
+                    module.pack_cpu_weights()
+            if self.hc_count > 1:
+                for linear in (self.fc_embedding, self.fc_hidden):
+                    _amx_process_weight_after_loading(linear, ["weight"])
+        return loaded_params
 
     @torch.no_grad()
     def forward(
