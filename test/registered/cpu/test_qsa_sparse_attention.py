@@ -212,6 +212,10 @@ class TestQSAIndexerSelection(CustomTestCase):
             blocks, positions, seq_lens, ratio, token_topk
         )
         self.assertTrue(torch.equal(got, expect))
+        got_i32 = torch.ops.sgl_kernel.qsa_expand_block_indices_cpu(
+            blocks, positions.int(), seq_lens.int(), ratio, token_topk
+        )
+        self.assertTrue(torch.equal(got_i32, expect))
 
 
 class TestGroupedGemmaRMSNorm(CustomTestCase):

@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <functional>
 #include <limits>
 #include <numeric>
 #include <vector>
@@ -91,7 +92,7 @@ at::Tensor qsa_topk_cpu(at::Tensor& logits, at::Tensor& starts, at::Tensor& leng
   at::Tensor starts_c = starts.contiguous();
   at::Tensor lengths_c = lengths.contiguous();
 
-  auto output = at::full({rows, topk}, -1, logits.options().dtype(at::kInt));
+  auto output = at::empty({rows, topk}, logits.options().dtype(at::kInt));
   const float* lg = logits.data_ptr<float>();
   const int* st = starts_c.data_ptr<int>();
   const int* ln = lengths_c.data_ptr<int>();
@@ -101,12 +102,16 @@ at::Tensor qsa_topk_cpu(at::Tensor& logits, at::Tensor& starts, at::Tensor& leng
     std::vector<int> idx;
     for (int64_t r = begin; r < end; ++r) {
       const int64_t length = ln[r];
-      if (length <= 0) continue;
+      int* o = out + r * topk;
+      if (length <= 0) {
+        std::fill(o, o + topk, -1);
+        continue;
+      }
       TORCH_CHECK(st[r] >= 0 && st[r] + length <= width, "qsa_topk: window out of range");
       const float* row = lg + r * row_stride + st[r];
-      int* o = out + r * topk;
       if (length <= topk) {
         std::iota(o, o + length, 0);
+        std::fill(o + length, o + topk, -1);
         continue;
       }
       idx.resize(length);
@@ -149,21 +154,32 @@ at::Tensor qsa_expand_block_indices_cpu(
   CHECK_EQ(block_topk, (token_topk + compress_ratio - 1) / compress_ratio);
   CHECK_EQ(query_positions.numel(), rows);
   CHECK_EQ(seq_lens.numel(), rows);
-  at::Tensor qpos = query_positions.to(at::kLong).contiguous();
-  at::Tensor slen = seq_lens.to(at::kLong).contiguous();
+  auto as_index = [](const at::Tensor& t) {
+    return t.scalar_type() == at::kInt ? t.contiguous() : t.to(at::kLong).contiguous();
+  };
+  at::Tensor qpos = as_index(query_positions);
+  at::Tensor slen = as_index(seq_lens);
+  auto load = [](const at::Tensor& t) -> std::function<int64_t(int64_t)> {
+    if (t.scalar_type() == at::kInt) {
+      const int* p = t.data_ptr<int>();
+      return [p](int64_t i) { return static_cast<int64_t>(p[i]); };
+    }
+    const int64_t* p = t.data_ptr<int64_t>();
+    return [p](int64_t i) { return p[i]; };
+  };
 
   const int64_t final_topk = token_topk + compress_ratio - 1;
-  auto output = at::full({rows, final_topk}, -1, block_indices.options());
+  auto output = at::empty({rows, final_topk}, block_indices.options());
   const int* blocks = block_indices.data_ptr<int>();
-  const int64_t* qp = qpos.data_ptr<int64_t>();
-  const int64_t* sl = slen.data_ptr<int64_t>();
+  const auto qp = load(qpos);
+  const auto sl = load(slen);
   int* out = output.data_ptr<int>();
 
   at::parallel_for(0, rows, 16, [&](int64_t begin, int64_t end) {
     for (int64_t r = begin; r < end; ++r) {
       const int* b = blocks + r * block_topk;
       int* o = out + r * final_topk;
-      const int64_t seq_len = sl[r];
+      const int64_t seq_len = sl(r);
       int64_t n = 0;
       for (int64_t c = 0; c < token_topk; ++c) {
         const int64_t blk = b[c / compress_ratio];
@@ -171,13 +187,14 @@ at::Tensor qsa_expand_block_indices_cpu(
         const int64_t tok = blk * compress_ratio + c % compress_ratio;
         if (tok < seq_len) o[n++] = static_cast<int>(tok);
       }
-      const int64_t visible = qp[r] + 1;
+      const int64_t visible = qp(r) + 1;
       const int64_t tail_start = floor_div(visible, compress_ratio) * compress_ratio;
       const int64_t tail_count = visible - tail_start;
       for (int64_t j = 0; j < compress_ratio - 1 && j < tail_count; ++j) {
         const int64_t tok = tail_start + j;
         if (tok >= 0 && tok < seq_len) o[n++] = static_cast<int>(tok);
       }
+      std::fill(o + n, o + final_topk, -1);
     }
   });
   return output;
