@@ -37,6 +37,27 @@ class TestHcLinear(CustomTestCase):
         self.assertEqual(out.shape, (M, N))
         torch.testing.assert_close(out, ref, atol=2e-2, rtol=2e-2)
 
+    @parametrize(M=[1, 3, 8, 9, 33, 1000], n2=[4, 5], K=[256, 8192])
+    def test_hc_linear_split(self, M, n2, K):
+        n1 = 256
+        x = torch.randn(M, K, dtype=torch.bfloat16)
+        w1 = torch.randn(n1, K, dtype=torch.bfloat16) * 0.05
+        w2 = torch.randn(n2, K, dtype=torch.bfloat16) * 0.05
+        wp = torch.ops.sgl_kernel.hc_pack_weight(torch.cat([w1, w2]))
+        o1, o2 = torch.ops.sgl_kernel.hc_linear_split_cpu(
+            x, wp, n1, 1, 0.25, n2, 3, 0.25
+        )
+        ref1 = torch.ops.sgl_kernel.hc_linear_cpu(
+            x, torch.ops.sgl_kernel.hc_pack_weight(w1), n1, 1, 0.25
+        )
+        ref2 = torch.ops.sgl_kernel.hc_linear_cpu(
+            x, torch.ops.sgl_kernel.hc_pack_weight(w2), n2, 3, 0.25
+        )
+        self.assertEqual(o1.shape, (M, n1))
+        self.assertEqual(o2.shape, (M, n2))
+        torch.testing.assert_close(o1, ref1, atol=2e-2, rtol=2e-2)
+        torch.testing.assert_close(o2, ref2, atol=2e-2, rtol=2e-2)
+
     @parametrize(M=[1, 3, 8, 9, 33, 128], hc=[4, 5], K=[64, 256])
     def test_hc_linear_mix(self, M, hc, K):
         hs = 256

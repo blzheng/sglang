@@ -787,6 +787,10 @@ def register_fake_ops(tp_size: int):
     def _(x, w, n, act, scale):
         return x.new_empty(x.shape[0], n)
 
+    @register_cpu_compile_fake("hc_linear_split_cpu")
+    def _(x, w, n1, act1, scale1, n2, act2, scale2):
+        return x.new_empty(x.shape[0], n1), x.new_empty(x.shape[0], n2)
+
     @register_cpu_compile_fake("hc_linear_mix_cpu")
     def _(x, wp, xn, hc, scale):
         return xn.new_empty(xn.shape[0], xn.shape[1] // hc)

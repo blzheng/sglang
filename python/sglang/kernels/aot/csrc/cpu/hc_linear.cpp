@@ -59,6 +59,28 @@ epilogue_store(const float* __restrict__ src, at::BFloat16* __restrict__ dst, in
   }
 }
 
+// Output columns [0, n1) go to o1 with (a1, s1); with o2 set, columns [n1, n1 + n2) go to o2 with (a2, s2).
+// n1 is then a multiple of kBlockN so that no packed block straddles the two outputs.
+struct HcOut {
+  at::BFloat16* o1;
+  int64_t n1;
+  int a1;
+  float s1;
+  at::BFloat16* o2 = nullptr;
+  int64_t n2 = 0;
+  int a2 = kActNone;
+  float s2 = 1.f;
+
+  inline void store(const float* src, int64_t m, int64_t nb, int64_t width) const {
+    const int64_t c0 = nb * kBlockN;
+    if (c0 < n1) {
+      epilogue_store(src, o1 + m * n1 + c0, std::min(width, n1 - c0), a1, s1);
+    } else if (o2 != nullptr && c0 - n1 < n2) {
+      epilogue_store(src, o2 + m * n2 + (c0 - n1), std::min(width, n2 - (c0 - n1)), a2, s2);
+    }
+  }
+};
+
 // Accumulates M rows of x against k pairs [kp_begin, kp_end) of one packed block into acc[M][32].
 template <int M, int NV>
 inline void gemv_block(
@@ -100,16 +122,7 @@ inline void gemv_block(
 // Small-M path: split-K GEMV, every thread streams a slice of the packed weight.
 template <int M>
 void hc_gemv_impl(
-    at::BFloat16* out,
-    const at::BFloat16* x,
-    const at::BFloat16* wp,
-    float* part,
-    int64_t N,
-    int64_t npad,
-    int64_t K,
-    int64_t KS,
-    int act,
-    float scale) {
+    const HcOut& out, const at::BFloat16* x, const at::BFloat16* wp, float* part, int64_t npad, int64_t K, int64_t KS) {
   const int64_t NB = div_up(npad, kBlockN);
   const int64_t units = K / TILE_K;
   const int64_t tasks = NB * KS;
@@ -133,9 +146,8 @@ void hc_gemv_impl(
         gemv_block<M, 1>(x, wb, K, kp_begin, kp_end, acc);
       }
       if (KS == 1) {
-        const int64_t ncols = std::min(width, N - nb * kBlockN);
         for (int m = 0; m < M; ++m) {
-          epilogue_store(acc + m * kBlockN, out + m * N + nb * kBlockN, ncols, act, scale);
+          out.store(acc + m * kBlockN, m, nb, width);
         }
       } else {
         std::copy(acc, acc + M * kBlockN, part + t * M * kBlockN);
@@ -147,7 +159,7 @@ void hc_gemv_impl(
       balance211(NB, nth, ith, b0, b1);
       alignas(64) float sum[kBlockN];
       for (int64_t nb = b0; nb < b1; ++nb) {
-        const int64_t ncols = std::min(block_width(npad, nb), N - nb * kBlockN);
+        const int64_t width = block_width(npad, nb);
         for (int m = 0; m < M; ++m) {
           std::fill(sum, sum + kBlockN, 0.f);
           for (int64_t ks = 0; ks < KS; ++ks) {
@@ -156,7 +168,7 @@ void hc_gemv_impl(
               sum[c] += p[c];
             }
           }
-          epilogue_store(sum, out + m * N + nb * kBlockN, ncols, act, scale);
+          out.store(sum, m, nb, width);
         }
       }
     }
@@ -167,7 +179,14 @@ void hc_gemv_impl(
 // weight columns, so minimize the bytes the busiest thread reads (plus a per-call overhead and, with KS > 1,
 // the fp32 partial round trip) while keeping every thread busy when the shape allows it.
 inline void choose_brgemm_split(
-    int64_t M, int64_t NB, int64_t K, int64_t nth, int64_t width, bool allow_split_k, int64_t& BM_out, int64_t& KS_out) {
+    int64_t M,
+    int64_t NB,
+    int64_t K,
+    int64_t nth,
+    int64_t width,
+    bool allow_split_k,
+    int64_t& BM_out,
+    int64_t& KS_out) {
   constexpr double kCallBytes = 32 * 1024;  // rough fixed cost of one brgemm call, in streamed bytes
   const int64_t units = K / TILE_K;
   const int64_t mmax = std::min<int64_t>(kBlockMMax, div_up(M, kMinBlockM) * kMinBlockM);
@@ -199,15 +218,7 @@ inline int64_t hc_block_m(int64_t M) {
 
 // Large-M path: AMX brgemm over [M blocks, N blocks] with the epilogue on the fp32 tile.
 void hc_brgemm_impl(
-    at::BFloat16* out,
-    const at::BFloat16* x,
-    const at::BFloat16* wp,
-    int64_t M,
-    int64_t N,
-    int64_t npad,
-    int64_t K,
-    int act,
-    float scale) {
+    const HcOut& out, const at::BFloat16* x, const at::BFloat16* wp, int64_t M, int64_t npad, int64_t K) {
   const int64_t NB = div_up(npad, kBlockN);
   const int64_t BM = hc_block_m(M);
   const int64_t MB = div_up(M, BM);
@@ -219,9 +230,8 @@ void hc_brgemm_impl(
       const int64_t width = block_width(npad, nb);
       at::native::cpublas::brgemm(
           msize, width, K, K, width, kBlockN, /* add_C */ false, x + m0 * K, wp + nb * kBlockN * K, Ctmp);
-      const int64_t ncols = std::min(width, N - nb * kBlockN);
       for (int64_t m = 0; m < msize; ++m) {
-        epilogue_store(Ctmp + m * kBlockN, out + (m0 + m) * N + nb * kBlockN, ncols, act, scale);
+        out.store(Ctmp + m * kBlockN, m0 + m, nb, width);
       }
     });
     at::native::cpublas::brgemm_release();
@@ -248,8 +258,8 @@ inline void mix_epilogue_store(
       // Same fp32 sigmoid + single bf16 rounding as epilogue_store(kActSigmoid).
       at::vec::Vectorized<float> e = at::vec::Vectorized<float>(_mm512_sub_ps(_mm512_setzero_ps(), v)).exp();
       __m512 g = _mm512_div_ps(one, _mm512_add_ps(one, __m512(e)));
-      g = _mm512_castsi512_ps(_mm512_slli_epi32(
-          _mm512_cvtepu16_epi32(reinterpret_cast<__m256i>(_mm512_cvtneps_pbh(g))), 16));
+      g = _mm512_castsi512_ps(
+          _mm512_slli_epi32(_mm512_cvtepu16_epi32(reinterpret_cast<__m256i>(_mm512_cvtneps_pbh(g))), 16));
       const __m512 x = _mm512_castsi512_ps(_mm512_slli_epi32(
           _mm512_cvtepu16_epi32(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(xn + c * hs + j))), 16));
       sum = _mm512_fmadd_ps(g, x, sum);
@@ -295,7 +305,12 @@ void hc_mix_gemv_impl(
       if (KS == 1) {
         for (int m = 0; m < M; ++m) {
           mix_epilogue_store(
-              acc + m * kBlockN, M * kBlockN, xn + m * hc * hs + jb * kBlockN, hs, hc, scale,
+              acc + m * kBlockN,
+              M * kBlockN,
+              xn + m * hc * hs + jb * kBlockN,
+              hs,
+              hc,
+              scale,
               out + m * hs + jb * kBlockN);
         }
       } else {
@@ -316,7 +331,12 @@ void hc_mix_gemv_impl(
         }
         for (int m = 0; m < M; ++m) {
           mix_epilogue_store(
-              acc + m * kBlockN, M * kBlockN, xn + m * hc * hs + jb * kBlockN, hs, hc, scale,
+              acc + m * kBlockN,
+              M * kBlockN,
+              xn + m * hc * hs + jb * kBlockN,
+              hs,
+              hc,
+              scale,
               out + m * hs + jb * kBlockN);
         }
       }
@@ -349,12 +369,25 @@ void hc_mix_brgemm_impl(
         const int64_t msize = std::min(M - m0, BM);
         for (int64_t c = 0; c < hc; ++c) {
           at::native::cpublas::brgemm(
-              msize, kBlockN, K, K, kBlockN, kBlockN, /* add_C */ false, x + m0 * K,
-              wp + (jb * hc + c) * kBlockN * K, Ctmp + c * BM * kBlockN);
+              msize,
+              kBlockN,
+              K,
+              K,
+              kBlockN,
+              kBlockN,
+              /* add_C */ false,
+              x + m0 * K,
+              wp + (jb * hc + c) * kBlockN * K,
+              Ctmp + c * BM * kBlockN);
         }
         for (int64_t m = 0; m < msize; ++m) {
           mix_epilogue_store(
-              Ctmp + m * kBlockN, BM * kBlockN, xn + (m0 + m) * hc * hs + jb * kBlockN, hs, hc, scale,
+              Ctmp + m * kBlockN,
+              BM * kBlockN,
+              xn + (m0 + m) * hc * hs + jb * kBlockN,
+              hs,
+              hc,
+              scale,
               out + (m0 + m) * hs + jb * kBlockN);
         }
       }
@@ -401,6 +434,69 @@ at::Tensor hc_pack_weight(const at::Tensor& w) {
   return packed;
 }
 
+namespace {
+
+void hc_linear_run(const HcOut& o, const at::Tensor& x, const at::Tensor& wp) {
+  const int64_t M = x.size(0);
+  const int64_t K = x.size(1);
+  const int64_t npad = wp.size(0);
+  if (M == 0) {
+    return;
+  }
+  const auto* xp = x.data_ptr<at::BFloat16>();
+  const auto* w = wp.data_ptr<at::BFloat16>();
+
+  if (M > kMaxGemvM) {
+    hc_brgemm_impl(o, xp, w, M, npad, K);
+    return;
+  }
+
+  const int64_t nth = at::get_num_threads();
+  const int64_t NB = div_up(npad, kBlockN);
+  const int64_t units = K / TILE_K;
+  const int64_t KS = NB >= nth ? 1 : std::min<int64_t>(units, div_up(nth, NB));
+  auto part = at::empty({KS > 1 ? NB * KS * M * kBlockN : 0}, x.options().dtype(at::kFloat));
+  float* pp = part.data_ptr<float>();
+  switch (M) {
+    case 1:
+      hc_gemv_impl<1>(o, xp, w, pp, npad, K, KS);
+      break;
+    case 2:
+      hc_gemv_impl<2>(o, xp, w, pp, npad, K, KS);
+      break;
+    case 3:
+      hc_gemv_impl<3>(o, xp, w, pp, npad, K, KS);
+      break;
+    case 4:
+      hc_gemv_impl<4>(o, xp, w, pp, npad, K, KS);
+      break;
+    case 5:
+      hc_gemv_impl<5>(o, xp, w, pp, npad, K, KS);
+      break;
+    case 6:
+      hc_gemv_impl<6>(o, xp, w, pp, npad, K, KS);
+      break;
+    case 7:
+      hc_gemv_impl<7>(o, xp, w, pp, npad, K, KS);
+      break;
+    default:
+      hc_gemv_impl<8>(o, xp, w, pp, npad, K, KS);
+      break;
+  }
+}
+
+void check_hc_linear_inputs(const at::Tensor& x, const at::Tensor& wp) {
+  CHECK_DIM(2, x);
+  CHECK_DIM(2, wp);
+  CHECK_INPUT(x);
+  CHECK_INPUT(wp);
+  TORCH_CHECK(x.scalar_type() == at::kBFloat16 && wp.scalar_type() == at::kBFloat16, "hc_linear_cpu expects bf16");
+  TORCH_CHECK(wp.size(1) == x.size(1), "hc_linear_cpu: K mismatch");
+  TORCH_CHECK(x.size(1) % TILE_K == 0, "hc_linear_cpu requires K % 32 == 0");
+}
+
+}  // namespace
+
 /**
  * y = act(scale * (x @ w^T)) for any number of rows.
  *
@@ -413,66 +509,38 @@ at::Tensor hc_pack_weight(const at::Tensor& w) {
  * occupies all threads even when N is tiny; larger M uses AMX brgemm.
  */
 at::Tensor hc_linear_cpu(const at::Tensor& x, const at::Tensor& wp, int64_t n, int64_t act, double scale) {
-  CHECK_DIM(2, x);
-  CHECK_DIM(2, wp);
-  CHECK_INPUT(x);
-  CHECK_INPUT(wp);
-  TORCH_CHECK(x.scalar_type() == at::kBFloat16 && wp.scalar_type() == at::kBFloat16, "hc_linear_cpu expects bf16");
-  const int64_t M = x.size(0);
-  const int64_t K = x.size(1);
-  const int64_t npad = wp.size(0);
-  TORCH_CHECK(wp.size(1) == K, "hc_linear_cpu: K mismatch");
-  TORCH_CHECK(n >= 1 && n <= npad, "hc_linear_cpu: invalid n");
-  TORCH_CHECK(K % TILE_K == 0, "hc_linear_cpu requires K % 32 == 0");
-
-  auto out = at::empty({M, n}, x.options());
-  if (M == 0) {
-    return out;
-  }
-  auto* o = out.data_ptr<at::BFloat16>();
-  const auto* xp = x.data_ptr<at::BFloat16>();
-  const auto* w = wp.data_ptr<at::BFloat16>();
-  const float sc = static_cast<float>(scale);
-  const int a = static_cast<int>(act);
-
-  if (M > kMaxGemvM) {
-    hc_brgemm_impl(o, xp, w, M, n, npad, K, a, sc);
-    return out;
-  }
-
-  const int64_t nth = at::get_num_threads();
-  const int64_t NB = div_up(npad, kBlockN);
-  const int64_t units = K / TILE_K;
-  const int64_t KS = NB >= nth ? 1 : std::min<int64_t>(units, div_up(nth, NB));
-  auto part = at::empty({KS > 1 ? NB * KS * M * kBlockN : 0}, x.options().dtype(at::kFloat));
-  float* pp = part.data_ptr<float>();
-  switch (M) {
-    case 1:
-      hc_gemv_impl<1>(o, xp, w, pp, n, npad, K, KS, a, sc);
-      break;
-    case 2:
-      hc_gemv_impl<2>(o, xp, w, pp, n, npad, K, KS, a, sc);
-      break;
-    case 3:
-      hc_gemv_impl<3>(o, xp, w, pp, n, npad, K, KS, a, sc);
-      break;
-    case 4:
-      hc_gemv_impl<4>(o, xp, w, pp, n, npad, K, KS, a, sc);
-      break;
-    case 5:
-      hc_gemv_impl<5>(o, xp, w, pp, n, npad, K, KS, a, sc);
-      break;
-    case 6:
-      hc_gemv_impl<6>(o, xp, w, pp, n, npad, K, KS, a, sc);
-      break;
-    case 7:
-      hc_gemv_impl<7>(o, xp, w, pp, n, npad, K, KS, a, sc);
-      break;
-    default:
-      hc_gemv_impl<8>(o, xp, w, pp, n, npad, K, KS, a, sc);
-      break;
-  }
+  check_hc_linear_inputs(x, wp);
+  TORCH_CHECK(n >= 1 && n <= wp.size(0), "hc_linear_cpu: invalid n");
+  auto out = at::empty({x.size(0), n}, x.options());
+  hc_linear_run({out.data_ptr<at::BFloat16>(), n, static_cast<int>(act), static_cast<float>(scale)}, x, wp);
   return out;
+}
+
+/**
+ * Two hc_linear_cpu outputs from one pass over x, for weights stacked along N before hc_pack_weight:
+ * y1 = act1(scale1 * (x @ w[:n1]^T)), y2 = act2(scale2 * (x @ w[n1:n1 + n2]^T)). n1 % 32 == 0.
+ */
+std::tuple<at::Tensor, at::Tensor> hc_linear_split_cpu(
+    const at::Tensor& x,
+    const at::Tensor& wp,
+    int64_t n1,
+    int64_t act1,
+    double scale1,
+    int64_t n2,
+    int64_t act2,
+    double scale2) {
+  check_hc_linear_inputs(x, wp);
+  TORCH_CHECK(n1 >= 1 && n1 % kBlockN == 0, "hc_linear_split_cpu: n1 must be a positive multiple of 32");
+  TORCH_CHECK(n2 >= 1 && n1 + n2 <= wp.size(0), "hc_linear_split_cpu: invalid n2");
+  auto y1 = at::empty({x.size(0), n1}, x.options());
+  auto y2 = at::empty({x.size(0), n2}, x.options());
+  HcOut o{y1.data_ptr<at::BFloat16>(), n1, static_cast<int>(act1), static_cast<float>(scale1)};
+  o.o2 = y2.data_ptr<at::BFloat16>();
+  o.n2 = n2;
+  o.a2 = static_cast<int>(act2);
+  o.s2 = static_cast<float>(scale2);
+  hc_linear_run(o, x, wp);
+  return {y1, y2};
 }
 
 /**
@@ -485,7 +553,8 @@ at::Tensor hc_pack_weight_mix(const at::Tensor& w, int64_t hc) {
   const int64_t N = w.size(0);
   const int64_t hs = N / hc;
   TORCH_CHECK(hc >= 1 && hc <= kMaxMixHc && hs * hc == N && hs % kBlockN == 0, "hc_pack_weight_mix: bad shape");
-  at::Tensor reordered = w.contiguous().view({hc, hs / kBlockN, kBlockN, w.size(1)}).transpose(0, 1).reshape({N, w.size(1)});
+  at::Tensor reordered =
+      w.contiguous().view({hc, hs / kBlockN, kBlockN, w.size(1)}).transpose(0, 1).reshape({N, w.size(1)});
   return hc_pack_weight(reordered.contiguous());
 }
 
@@ -499,7 +568,8 @@ at::Tensor hc_pack_weight_mix(const at::Tensor& w, int64_t hc) {
  * xn : [M, hc * hs] bf16 normalized HC input
  * return [M, hs] bf16
  */
-at::Tensor hc_linear_mix_cpu(const at::Tensor& x, const at::Tensor& wp, const at::Tensor& xn, int64_t hc, double scale) {
+at::Tensor
+hc_linear_mix_cpu(const at::Tensor& x, const at::Tensor& wp, const at::Tensor& xn, int64_t hc, double scale) {
   CHECK_DIM(2, x);
   CHECK_DIM(2, wp);
   CHECK_DIM(2, xn);
@@ -537,8 +607,8 @@ at::Tensor hc_linear_mix_cpu(const at::Tensor& x, const at::Tensor& wp, const at
   auto part = at::empty({KS > 1 ? JB * KS * hc * M * kBlockN : 0}, x.options().dtype(at::kFloat));
   float* pp = part.data_ptr<float>();
   switch (M) {
-#define HC_MIX_CASE(m) \
-  case m:              \
+#define HC_MIX_CASE(m)                                         \
+  case m:                                                      \
     hc_mix_gemv_impl<m>(o, xp, xnp, w, pp, hs, hc, K, KS, sc); \
     break;
     HC_MIX_CASE(1)

@@ -189,6 +189,9 @@ class GatedResidual(nn.Module):
             self._mix_flydsl_weight_key = None
 
         self._cpu_packed = _CPU_UNPACKED
+        # CPU: input_mix_weight_down holds the down and inject rows packed
+        # together, so mix computes the inject gate from the same pass over x.
+        self._cpu_down_inject = False
         self._gate_stream = None
         if use_combine:
             self.block_inject_weight = nn.Linear(
@@ -332,10 +335,22 @@ class GatedResidual(nn.Module):
             and self.hidden_size % 32 == 0
             and self.params_dtype == torch.bfloat16
         )
+        down, up, inject = linears
+        fuse_inject = (
+            fuse_mix
+            and down is not None
+            and inject is not None
+            and up is not None
+            and up.weight.shape[1] % 32 == 0
+            and down.weight.shape[0] == up.weight.shape[1]
+        )
         for name, linear in zip(names, linears):
             if linear is None:
                 continue
             weight = linear.weight.data.contiguous()
+            if name == "input_mix_weight_down" and fuse_inject:
+                # hc_linear_cpu(n=lowrank) still reads just the down rows.
+                weight = torch.cat([weight, inject.weight.data.contiguous()])
             if name == "input_mix_weight_up" and fuse_mix:
                 # Rows reordered for hc_linear_mix_cpu; only that op may read it.
                 linear.weight.data = torch.ops.sgl_kernel.hc_pack_weight_mix(
@@ -344,6 +359,7 @@ class GatedResidual(nn.Module):
             else:
                 linear.weight.data = torch.ops.sgl_kernel.hc_pack_weight(weight)
         self._cpu_packed = _CPU_PACKED_MIX if fuse_mix else _CPU_PACKED
+        self._cpu_down_inject = fuse_inject
 
     def _flydsl_mix_ok(self) -> bool:
         if self._mix_flydsl_ok is None:
@@ -432,6 +448,27 @@ class GatedResidual(nn.Module):
                 self.hc_count,
                 self.hidden_size,
             ).to(self.params_dtype)
+        elif self._cpu_down_inject:
+            lowrank = self.input_mix_weight_up.weight.shape[1]
+            down, inject = torch.ops.sgl_kernel.hc_linear_split_cpu(
+                hyper_input_normed,
+                self.input_mix_weight_down.weight,
+                lowrank,
+                _HC_ACT_SILU,
+                1.0 / self.hc_count,
+                self.hc_count,
+                _HC_ACT_TWO_SIGMOID,
+                1.0 / self.hc_count,
+            )
+            mixed_input = torch.ops.sgl_kernel.hc_linear_mix_cpu(
+                down,
+                self.input_mix_weight_up.weight,
+                hyper_input_normed.contiguous(),
+                self.hc_count,
+                1.0,
+            ).to(self.params_dtype)
+            # The inject gate rides in the partials slot; combine reads it on CPU.
+            return mixed_input, (hyper_input, hyper_input_normed, inject)
         else:
             mixed_input = self._mix_compute(
                 hyper_input_normed,
@@ -473,6 +510,7 @@ class GatedResidual(nn.Module):
         hyper_input, _, partials = residuals
         if (
             partials is not None
+            and not _is_cpu
             and next_norm is not None
             and next_norm.group_size == self.hidden_size
             and next_norm.weight.dtype == torch.bfloat16
@@ -500,12 +538,16 @@ class GatedResidual(nn.Module):
             and block_output.dtype == torch.bfloat16
             and hyper_input.dtype == torch.bfloat16
         ):
-            inject = torch.ops.sgl_kernel.hc_linear_cpu(
-                residuals[1],
-                self.block_inject_weight.weight,
-                self.hc_count,
-                _HC_ACT_TWO_SIGMOID,
-                1.0 / self.hc_count,
+            inject = (
+                partials
+                if partials is not None
+                else torch.ops.sgl_kernel.hc_linear_cpu(
+                    residuals[1],
+                    self.block_inject_weight.weight,
+                    self.hc_count,
+                    _HC_ACT_TWO_SIGMOID,
+                    1.0 / self.hc_count,
+                )
             )
             return torch.ops.sgl_kernel.hc_combine_apply_norm_cpu(
                 block_output.contiguous(),
@@ -522,6 +564,20 @@ class GatedResidual(nn.Module):
         residuals: tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]],
     ) -> torch.Tensor:
         hyper_input, hyper_input_normed, partials = residuals
+        if partials is not None and _is_cpu:
+            # The inject gate mix computed (see _cpu_down_inject).
+            if block_output.shape[0] == 0:
+                return hyper_input.to(self.params_dtype)
+            if not torch.compiler.is_compiling():
+                return torch.ops.sgl_kernel.hc_combine_apply_cpu(
+                    block_output.contiguous(), hyper_input.contiguous(), partials
+                ).to(self.params_dtype)
+            injection = block_output.unsqueeze(-2) * partials.unsqueeze(-1)
+            return (
+                (hyper_input.unflatten(-1, (self.hc_count, self.hidden_size)) + injection)
+                .flatten(-2)
+                .to(self.params_dtype)
+            )
         if partials is not None:
             from sglang.kernels.ops.elementwise.hc_combine_decode import (
                 hc_combine_apply,

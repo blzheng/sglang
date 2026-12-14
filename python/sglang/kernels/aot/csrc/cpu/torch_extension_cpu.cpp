@@ -72,8 +72,8 @@ std::tuple<at::Tensor, at::Tensor> fused_scale_residual_norm_scale_shift_cpu(
     double eps);
 
 // qwen3_next_rmsnorm_gated
-at::Tensor fused_rmsnorm_gated_cpu(
-    at::Tensor& input, at::Tensor& weight, at::Tensor& gate, double eps, bool sigmoid_gate);
+at::Tensor
+fused_rmsnorm_gated_cpu(at::Tensor& input, at::Tensor& weight, at::Tensor& gate, double eps, bool sigmoid_gate);
 
 // fused_add_rmsnorm
 void fused_add_rmsnorm_cpu(at::Tensor& input, at::Tensor& residual, at::Tensor& weight, double eps);
@@ -281,10 +281,10 @@ at::Tensor qwen4_varlen_conv_cpu(
     const std::optional<at::Tensor>& track_offsets,
     bool apply_silu);
 at::Tensor qsa_topk_cpu(at::Tensor& logits, at::Tensor& starts, at::Tensor& lengths, int64_t topk);
-at::Tensor qsa_logical_to_physical_cpu(
-    at::Tensor& logical, at::Tensor& seq_ids, at::Tensor& seq_lens, at::Tensor& table);
-at::Tensor qsa_mqa_prefill_cpu(
-    at::Tensor& q, at::Tensor& k, at::Tensor& row_starts, at::Tensor& row_ends, double divisor);
+at::Tensor
+qsa_logical_to_physical_cpu(at::Tensor& logical, at::Tensor& seq_ids, at::Tensor& seq_lens, at::Tensor& table);
+at::Tensor
+qsa_mqa_prefill_cpu(at::Tensor& q, at::Tensor& k, at::Tensor& row_starts, at::Tensor& row_ends, double divisor);
 at::Tensor qsa_mqa_decode_cpu(
     at::Tensor& q,
     at::Tensor& k_cache,
@@ -494,6 +494,15 @@ void fused_linear_sigmoid_mul_add_(
 // hyper-connection small-M linear with fused epilogue
 at::Tensor hc_pack_weight(const at::Tensor& w);
 at::Tensor hc_linear_cpu(const at::Tensor& x, const at::Tensor& wp, int64_t n, int64_t act, double scale);
+std::tuple<at::Tensor, at::Tensor> hc_linear_split_cpu(
+    const at::Tensor& x,
+    const at::Tensor& wp,
+    int64_t n1,
+    int64_t act1,
+    double scale1,
+    int64_t n2,
+    int64_t act2,
+    double scale2);
 at::Tensor hc_pack_weight_mix(const at::Tensor& w, int64_t hc);
 at::Tensor hc_linear_mix_cpu(const at::Tensor& x, const at::Tensor& wp, const at::Tensor& xn, int64_t hc, double scale);
 at::Tensor hc_mix_apply_cpu(const at::Tensor& w, const at::Tensor& x, int64_t hc);
@@ -502,8 +511,8 @@ std::tuple<at::Tensor, at::Tensor> hc_combine_apply_norm_cpu(
     const at::Tensor& block, const at::Tensor& res, const at::Tensor& inj, const at::Tensor& norm_weight, double eps);
 
 // fused MXFP8 embedding lookup
-at::Tensor mxfp8_embedding_cpu(
-    const at::Tensor& ids, const at::Tensor& weight, const at::Tensor& scale, const at::Tensor& mask);
+at::Tensor
+mxfp8_embedding_cpu(const at::Tensor& ids, const at::Tensor& weight, const at::Tensor& scale, const at::Tensor& mask);
 
 // bmm
 void bmm_cpu(at::Tensor& out, at::Tensor& mat1, at::Tensor& mat2, bool is_vnni, const std::optional<at::Tensor>& scale);
@@ -786,7 +795,9 @@ TORCH_LIBRARY_FRAGMENT(sgl_kernel, m) {
   m.impl("layernorm_cpu", torch::kCPU, &layernorm_cpu);
   m.def("l2norm_cpu(Tensor input, float eps) -> Tensor");
   m.impl("l2norm_cpu", torch::kCPU, &l2norm_cpu);
-  m.def("fused_rmsnorm_gated_cpu(Tensor input, Tensor weight, Tensor gate, float eps, bool sigmoid_gate=False) -> Tensor");
+  m.def(
+      "fused_rmsnorm_gated_cpu(Tensor input, Tensor weight, Tensor gate, float eps, bool sigmoid_gate=False) -> "
+      "Tensor");
   m.impl("fused_rmsnorm_gated_cpu", torch::kCPU, &fused_rmsnorm_gated_cpu);
   m.def("fused_add_rmsnorm_cpu(Tensor(a!) input, Tensor(a!) residual, Tensor weight, float eps) -> ()");
   m.impl("fused_add_rmsnorm_cpu", torch::kCPU, &fused_add_rmsnorm_cpu);
@@ -948,7 +959,9 @@ TORCH_LIBRARY_FRAGMENT(sgl_kernel, m) {
   m.impl("decode_attention_cpu", torch::kCPU, &decode_attention_cpu);
 
   // qsa sparse attention
-  m.def("qsa_sparse_attention_cpu(Tensor query, Tensor k_buffer, Tensor v_buffer, Tensor slots, float sm_scale) -> Tensor");
+  m.def(
+      "qsa_sparse_attention_cpu(Tensor query, Tensor k_buffer, Tensor v_buffer, Tensor slots, float sm_scale) -> "
+      "Tensor");
   m.impl("qsa_sparse_attention_cpu", torch::kCPU, &qsa_sparse_attention_cpu);
 
   // qsa indexer selection
@@ -966,7 +979,9 @@ TORCH_LIBRARY_FRAGMENT(sgl_kernel, m) {
   m.impl("qsa_topk_cpu", torch::kCPU, &qsa_topk_cpu);
   m.def("qsa_mqa_prefill_cpu(Tensor q, Tensor k, Tensor row_starts, Tensor row_ends, float divisor) -> Tensor");
   m.impl("qsa_mqa_prefill_cpu", torch::kCPU, &qsa_mqa_prefill_cpu);
-  m.def("qsa_mqa_decode_cpu(Tensor q, Tensor k_cache, Tensor page_table, Tensor context_lens, SymInt max_model_len, float divisor) -> Tensor");
+  m.def(
+      "qsa_mqa_decode_cpu(Tensor q, Tensor k_cache, Tensor page_table, Tensor context_lens, SymInt max_model_len, "
+      "float divisor) -> Tensor");
   m.impl("qsa_mqa_decode_cpu", torch::kCPU, &qsa_mqa_decode_cpu);
   m.def("qsa_logical_to_physical_cpu(Tensor logical, Tensor seq_ids, Tensor seq_lens, Tensor table) -> Tensor");
   m.impl("qsa_logical_to_physical_cpu", torch::kCPU, &qsa_logical_to_physical_cpu);
@@ -1091,6 +1106,11 @@ TORCH_LIBRARY_FRAGMENT(sgl_kernel, m) {
   m.impl("hc_pack_weight", torch::kCPU, &hc_pack_weight);
   m.def("hc_linear_cpu(Tensor x, Tensor wp, int n, int act, float scale) -> Tensor");
   m.impl("hc_linear_cpu", torch::kCPU, &hc_linear_cpu);
+
+  m.def(
+      "hc_linear_split_cpu(Tensor x, Tensor wp, int n1, int act1, float scale1, int n2, int act2, float scale2) -> "
+      "(Tensor, Tensor)");
+  m.impl("hc_linear_split_cpu", torch::kCPU, &hc_linear_split_cpu);
   m.def("hc_pack_weight_mix(Tensor w, int hc) -> Tensor");
   m.impl("hc_pack_weight_mix", torch::kCPU, &hc_pack_weight_mix);
   m.def("hc_linear_mix_cpu(Tensor x, Tensor wp, Tensor xn, int hc, float scale) -> Tensor");
