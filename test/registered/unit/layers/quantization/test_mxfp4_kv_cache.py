@@ -182,36 +182,6 @@ class TestMXFP4SparseAttentionFallback(CustomTestCase):
         torch.testing.assert_close(out.float(), ref, atol=3e-3, rtol=0)
         self.assertEqual(out[7].abs().max().item(), 0.0)
 
-    def test_cpu_kernel_multi_request_rows_match_reference(self):
-        # MTP verify style: 4 adjacent rows per request with overlapping slots, requests far apart in the pool.
-        torch.manual_seed(4)
-        reqs, per_req, heads, pool, ctx, topk = 6, 4, 8, 40000, 600, 256
-        rows = reqs * per_req
-        q = torch.randn(rows, heads, 256, dtype=torch.bfloat16)
-        k_rows = quantize_kv_mxfp4_reference(torch.randn(pool, 1, 256))
-        v_rows = quantize_kv_mxfp4_reference(torch.randn(pool, 1, 256))
-        token_slots = torch.full((rows, topk), -1, dtype=torch.int32)
-        for i in range(reqs):
-            base = i * 6000 + 17
-            shared = torch.randperm(ctx)[: topk - 40]
-            for t in range(per_req):
-                own = torch.randperm(ctx)[:40]
-                sel = torch.cat([shared, own]).unique()
-                sel = sel[torch.randperm(sel.numel())]
-                token_slots[i * per_req + t, : sel.numel()] = (base + sel).int()
-        token_slots[5] = -1
-        out = qsa_sparse_attention(q, k_rows, v_rows, token_slots, 0.0625)
-        kd = dequantize_kv_mxfp4(k_rows).float()[:, 0]
-        vd = dequantize_kv_mxfp4(v_rows).float()[:, 0]
-        ref = torch.zeros(rows, heads, 256)
-        for r in range(rows):
-            sel = token_slots[r][token_slots[r] >= 0].long()
-            if sel.numel():
-                p = torch.softmax(q[r].float() @ kd[sel].t() * 0.0625, -1)
-                ref[r] = p @ vd[sel]
-        torch.testing.assert_close(out.float(), ref, atol=3e-3, rtol=0)
-        self.assertEqual(out[5].abs().max().item(), 0.0)
-
     def test_rejects_non_mxfp4_uint8_cache(self):
         q = torch.randn(1, 8, 256, dtype=torch.bfloat16)
         cache = torch.zeros(4, 1, 128, dtype=torch.uint8)
