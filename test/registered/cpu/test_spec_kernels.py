@@ -1,3 +1,4 @@
+import itertools
 import unittest
 from unittest import mock
 
@@ -1934,16 +1935,24 @@ class TestCausalConv1dUpdateMultiToken(CustomTestCase):
             cache_size,
         )
 
-        for layout in ["contiguous", "transpose_view"]:
-            with self.subTest(layout=layout):
+        for layout, icw_layout in itertools.product(
+            ["contiguous", "transpose_view"], ["contiguous", "transpose_view"]
+        ):
+            with self.subTest(layout=layout, icw_layout=icw_layout):
                 if layout == "contiguous":
                     x_in = x.clone()
                 else:
                     x_in = x.transpose(1, 2).contiguous().transpose(1, 2)
                 conv_states = conv_states_init.clone()
-                intermediate_conv_window = torch.zeros(
-                    cache_size, seqlen, dim, state_len, dtype=dtype
-                )
+                # KDA passes a [.., width - 1, dim] buffer as its transpose view.
+                if icw_layout == "contiguous":
+                    intermediate_conv_window = torch.zeros(
+                        cache_size, seqlen, dim, state_len, dtype=dtype
+                    )
+                else:
+                    intermediate_conv_window = torch.zeros(
+                        cache_size, seqlen, state_len, dim, dtype=dtype
+                    ).transpose(-1, -2)
                 retrieve_parent_token = torch.full(
                     (batch, seqlen), -7, dtype=torch.int64
                 )
@@ -2011,16 +2020,24 @@ class TestCausalConv1dUpdateMultiToken(CustomTestCase):
 
         # The GDN verify call site passes a [batch, dim, seqlen] transpose view
         # of a token-major buffer; a plain contiguous tensor must work too.
-        for layout in ["contiguous", "transpose_view"]:
-            with self.subTest(layout=layout):
+        for layout, icw_layout in itertools.product(
+            ["contiguous", "transpose_view"], ["contiguous", "transpose_view"]
+        ):
+            with self.subTest(layout=layout, icw_layout=icw_layout):
                 if layout == "contiguous":
                     x_in = x.clone()
                 else:
                     x_in = x.transpose(1, 2).contiguous().transpose(1, 2)
                 conv_states = conv_states_init.clone()
-                intermediate_conv_window = torch.zeros(
-                    cache_size, seqlen, dim, state_len, dtype=dtype
-                )
+                # KDA passes a [.., width - 1, dim] buffer as its transpose view.
+                if icw_layout == "contiguous":
+                    intermediate_conv_window = torch.zeros(
+                        cache_size, seqlen, dim, state_len, dtype=dtype
+                    )
+                else:
+                    intermediate_conv_window = torch.zeros(
+                        cache_size, seqlen, state_len, dim, dtype=dtype
+                    ).transpose(-1, -2)
                 out = torch.ops.sgl_kernel.causal_conv1d_update_cpu(
                     x_in,
                     conv_states,

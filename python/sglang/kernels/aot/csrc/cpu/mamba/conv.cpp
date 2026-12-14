@@ -458,12 +458,18 @@ void causal_conv1d_update_kernel_impl(
   });
 }
 
+// Element strides of intermediate_conv_window [cache_size, icw_steps, dim, width - 1];
+// any layout is accepted (e.g. KDA passes a transposed [.., width - 1, dim] buffer).
+struct IcwStrides {
+  int64_t cache, step, d, w;
+};
+
 // Chain target-verify update in a single parallel region. Every step is
 // column-local, so one [batch, dim-block] task convolves all `seqlen` tokens,
 // caches each token's post-step window and advances conv_states.
 //
 // input / out : [batch, seqlen, dim] token-major
-// icw         : [cache_size, icw_steps, dim, width - 1] or nullptr
+// icw         : [cache_size, icw_steps, dim, width - 1] (strided) or nullptr
 template <typename scalar_t>
 void causal_conv1d_update_chain_kernel_impl(
     scalar_t* __restrict__ out,
@@ -474,7 +480,7 @@ void causal_conv1d_update_chain_kernel_impl(
     const int32_t* __restrict__ conv_indices,
     scalar_t* __restrict__ icw,
     const int32_t* __restrict__ icw_indices,
-    int64_t icw_steps,
+    const IcwStrides icw_st,
     bool silu_activation,
     int64_t batch,
     int64_t dim,
@@ -483,7 +489,6 @@ void causal_conv1d_update_chain_kernel_impl(
   constexpr int64_t BLOCK_N = block_size_n() * 2;
   const int64_t NB = div_up(dim, BLOCK_N);
   const int64_t state_len = width - 1;
-  const int64_t entry_size = dim * state_len;
   const bool has_conv_states = true;
   const bool has_initial_states_value = true;
 
@@ -525,10 +530,10 @@ void causal_conv1d_update_chain_kernel_impl(
           const int32_t idx = icw_indices[bs];
           if (idx >= 0) {
             for (int64_t t = 0; t < seqlen; ++t) {
-              scalar_t* dst = icw + (idx * icw_steps + t) * entry_size;
+              scalar_t* dst = icw + idx * icw_st.cache + t * icw_st.step;
               for (int64_t d = nb_start; d < nb_start + nb_size; ++d) {
                 for (int64_t w = 0; w < state_len; ++w) {
-                  dst[d * state_len + w] = at_pos(t - state_len + 1 + w, d);
+                  dst[d * icw_st.d + w * icw_st.w] = at_pos(t - state_len + 1 + w, d);
                 }
               }
             }
@@ -554,10 +559,20 @@ void causal_conv1d_update_chain_kernel_impl(
 // the destination entry is [dim, state_len], so the copy transposes.
 template <typename scalar_t>
 inline void store_intermediate_conv_window(
-    scalar_t* __restrict__ dst, const scalar_t* const* cols, int64_t dim, int64_t state_len) {
+    scalar_t* __restrict__ dst,
+    const scalar_t* const* cols,
+    int64_t dim,
+    int64_t state_len,
+    const IcwStrides& st) {
+  if (st.d == 1) {
+    for (int64_t w = 0; w < state_len; ++w) {
+      std::copy(cols[w], cols[w] + dim, dst + w * st.w);
+    }
+    return;
+  }
   for (int64_t d = 0; d < dim; ++d) {
     for (int64_t w = 0; w < state_len; ++w) {
-      dst[d * state_len + w] = cols[w][d];
+      dst[d * st.d + w * st.w] = cols[w][d];
     }
   }
 }
@@ -571,7 +586,7 @@ inline void store_intermediate_conv_window(
 // conv_states : [num_lines, dim, width - 1] with dim contiguous (as_strided)
 // weight      : vnni-packed [dim/BLOCK_N, width/2, BLOCK_N, 2]
 // retrieve_*  : [>= batch, >= seqlen] int64 rows
-// icw         : [cache_size, icw_steps, dim, width - 1] contiguous
+// icw         : [cache_size, icw_steps, dim, width - 1] (strided)
 template <typename scalar_t>
 void causal_conv1d_update_tree_kernel_impl(
     scalar_t* __restrict__ out,
@@ -585,7 +600,7 @@ void causal_conv1d_update_tree_kernel_impl(
     int64_t* __restrict__ parent_token,
     scalar_t* __restrict__ icw,
     const int32_t* __restrict__ icw_indices,
-    int64_t icw_steps,
+    const IcwStrides icw_st,
     bool silu_activation,
     int64_t batch,
     int64_t dim,
@@ -694,7 +709,7 @@ void causal_conv1d_update_tree_kernel_impl(
           cols[w] = srcs[state_len - 1 - w];
         }
         store_intermediate_conv_window<scalar_t>(
-            icw + (icw_indices[bs] * icw_steps + t) * dim * state_len, cols.data(), dim, state_len);
+            icw + icw_indices[bs] * icw_st.cache + t * icw_st.step, cols.data(), dim, state_len, icw_st);
       }
     }
   });
@@ -995,7 +1010,6 @@ at::Tensor causal_conv1d_update_cpu(
     auto& icw = intermediate_conv_window.value();
     auto& isi = intermediate_state_indices.value();
     CHECK_DIM(4, icw);
-    CHECK_CONTIGUOUS(icw);
     CHECK_EQ(icw.scalar_type(), scalar_type);
     CHECK_GE(icw.size(1), seqlen);
     CHECK_EQ(icw.size(2), dim);
@@ -1007,7 +1021,11 @@ at::Tensor causal_conv1d_update_cpu(
   }
   const int32_t* intermediate_indices_ptr =
       cache_intermediate ? intermediate_state_indices.value().data_ptr<int32_t>() : nullptr;
-  const int64_t icw_steps = cache_intermediate ? intermediate_conv_window.value().size(1) : 0;
+  IcwStrides icw_st{0, 0, 0, 0};
+  if (cache_intermediate) {
+    const auto& icw = intermediate_conv_window.value();
+    icw_st = {icw.stride(0), icw.stride(1), icw.stride(2), icw.stride(3)};
+  }
 
   if (is_tree) {
     auto check_retrieve = [&](const at::Tensor& tensor) {
@@ -1041,7 +1059,7 @@ at::Tensor causal_conv1d_update_cpu(
           rpt.data_ptr<int64_t>(),
           cache_intermediate ? intermediate_conv_window.value().data_ptr<scalar_t>() : nullptr,
           intermediate_indices_ptr,
-          icw_steps,
+          icw_st,
           silu_activation,
           batch,
           dim,
@@ -1070,7 +1088,7 @@ at::Tensor causal_conv1d_update_cpu(
         conditional_data_ptr<int32_t>(conv_state_indices),
         cache_intermediate ? intermediate_conv_window.value().data_ptr<scalar_t>() : nullptr,
         intermediate_indices_ptr,
-        icw_steps,
+        icw_st,
         silu_activation,
         batch,
         dim,
