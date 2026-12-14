@@ -570,7 +570,12 @@ def qsa_sparse_attention_reference(
         return torch.ops.sgl_kernel.qsa_sparse_attention_cpu(
             q.contiguous(), k_cache, v_cache, token_slots.contiguous(), scale
         )
-    if q.device.type == "cpu" and q.dtype in (torch.bfloat16, torch.float32):
+    if (
+        q.device.type == "cpu"
+        and q.dtype in (torch.bfloat16, torch.float32)
+        and k_cache.dtype == q.dtype
+        and v_cache.dtype == q.dtype
+    ):
         return _qsa_sparse_attention_cpu(q, k_cache, v_cache, token_slots, scale)
     outputs = []
     repeats = q.shape[1] // k_cache.shape[1]

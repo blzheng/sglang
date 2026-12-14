@@ -70,6 +70,21 @@ class TestQSASparseAttention(CustomTestCase):
     def test_invalid_slots_in_the_middle(self):
         self._run(rows=8, topk=512, invalid_ratio=0.5)
 
+    def test_reference_with_fp8_kv_cache(self):
+        from sglang.srt.layers.attention.qsa.kernel import (
+            qsa_sparse_attention_reference,
+        )
+
+        q = torch.randn(3, 8, 64, dtype=torch.bfloat16)
+        k = torch.randn(128, 2, 64).to(torch.float8_e4m3fn)
+        v = torch.randn(128, 2, 64).to(torch.float8_e4m3fn)
+        slots = torch.randint(0, 128, (3, 16), dtype=torch.int32)
+        slots[1, ::3] = -1
+        out = qsa_sparse_attention_reference(q, k, v, slots, 0.125)
+        torch.testing.assert_close(
+            out.float(), _reference(q, k, v, slots, 0.125), atol=2e-2, rtol=2e-2
+        )
+
     def test_row_without_valid_slot_is_zero(self):
         q = torch.randn(2, 8, 64, dtype=torch.bfloat16)
         k = torch.randn(128, 2, 64, dtype=torch.bfloat16)
