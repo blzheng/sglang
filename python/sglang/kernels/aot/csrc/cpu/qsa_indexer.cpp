@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <functional>
 #include <limits>
 #include <numeric>
@@ -11,10 +12,6 @@
 #include "vec.h"
 
 namespace {
-
-inline float score_or_lowest(float x) {
-  return std::isnan(x) ? -std::numeric_limits<float>::infinity() : x;
-}
 
 inline int64_t floor_div(int64_t a, int64_t b) {
   int64_t q = a / b;
@@ -99,7 +96,8 @@ at::Tensor qsa_topk_cpu(at::Tensor& logits, at::Tensor& starts, at::Tensor& leng
   int* out = output.data_ptr<int>();
 
   at::parallel_for(0, rows, 1, [&](int64_t begin, int64_t end) {
-    std::vector<int> idx;
+    std::vector<uint32_t> keys;
+    int64_t hist[2048];
     for (int64_t r = begin; r < end; ++r) {
       const int64_t length = ln[r];
       int* o = out + r * topk;
@@ -114,16 +112,46 @@ at::Tensor qsa_topk_cpu(at::Tensor& logits, at::Tensor& starts, at::Tensor& leng
         std::fill(o + length, o + topk, -1);
         continue;
       }
-      idx.resize(length);
-      std::iota(idx.begin(), idx.end(), 0);
-      auto better = [row](int a, int b) {
-        const float x = score_or_lowest(row[a]);
-        const float y = score_or_lowest(row[b]);
-        return x > y || (x == y && a < b);
-      };
-      std::nth_element(idx.begin(), idx.begin() + topk, idx.end(), better);
-      std::sort(idx.begin(), idx.begin() + topk);
-      std::copy(idx.begin(), idx.begin() + topk, o);
+      // Radix select on order-preserving uint32 keys (NaN as -inf, -0 as +0): find the topk-th largest key, then
+      // emit indices in ascending order, taking ties at the threshold from the lowest index up.
+      keys.resize(length);
+      for (int64_t i = 0; i < length; ++i) {
+        const float x = row[i];
+        const float y = (x != x) ? -std::numeric_limits<float>::infinity() : x + 0.f;
+        uint32_t u;
+        std::memcpy(&u, &y, sizeof(u));
+        keys[i] = (u & 0x80000000u) ? ~u : (u | 0x80000000u);
+      }
+      uint32_t prefix = 0, mask = 0;
+      int64_t k = topk;
+      constexpr int kShift[3] = {21, 10, 0};
+      constexpr int kBits[3] = {11, 11, 10};
+      for (int p = 0; p < 3; ++p) {
+        const uint32_t nb = 1u << kBits[p];
+        std::fill(hist, hist + nb, 0);
+        const int sh = kShift[p];
+        if (p == 0) {
+          for (int64_t i = 0; i < length; ++i) ++hist[keys[i] >> sh];
+        } else {
+          for (int64_t i = 0; i < length; ++i) {
+            const uint32_t key = keys[i];
+            if ((key & mask) == prefix) ++hist[(key >> sh) & (nb - 1)];
+          }
+        }
+        int64_t b = nb - 1;
+        for (; b > 0 && hist[b] < k; --b) k -= hist[b];
+        prefix |= static_cast<uint32_t>(b) << sh;
+        mask |= (nb - 1) << sh;
+      }
+      // k ties at the threshold remain to be taken
+      int64_t n = 0;
+      for (int64_t i = 0; i < length; ++i) {
+        const uint32_t key = keys[i];
+        if (key > prefix || (key == prefix && k > 0)) {
+          k -= (key == prefix);
+          o[n++] = static_cast<int>(i);
+        }
+      }
     }
   });
   return output;

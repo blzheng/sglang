@@ -193,6 +193,24 @@ class TestQSAIndexerSelection(CustomTestCase):
         )
         self.assertEqual(out[0].tolist(), [16, 17, 18, 19])
 
+    def test_topk_ties_nan_and_signed_zero_match_stable_reference(self):
+        rows, n, topk = 6, 700, 100
+        logits = torch.randint(-3, 4, (rows, n)).float()
+        logits[1] = 0.0
+        logits[1, ::3] = -0.0
+        logits[2, ::5] = float("nan")
+        logits[3, ::7] = float("inf")
+        logits[3, 1::7] = float("-inf")
+        logits[4] = float("nan")
+        logits[5] = torch.randn(n)
+        starts = torch.zeros(rows, dtype=torch.int32)
+        lengths = torch.full((rows,), n, dtype=torch.int32)
+        out = torch.ops.sgl_kernel.qsa_topk_cpu(logits, starts, lengths, topk)
+        for r in range(rows):
+            x = torch.where(logits[r].isnan(), float("-inf"), logits[r]) + 0.0
+            order = sorted(range(n), key=lambda i: (-x[i].item(), i))[:topk]
+            self.assertEqual(out[r].tolist(), sorted(order), r)
+
     def test_expand_matches_torch_reference(self):
         from sglang.srt.layers.attention.qsa.kernel import (
             torch_expand_qsa_block_indices,
